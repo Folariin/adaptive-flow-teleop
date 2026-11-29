@@ -8,7 +8,7 @@ from unittest.mock import mock_open, patch
 
 import features
 import gsr_features
-from fuse_features import coverage_slice, export_windows, fuse_recordings, main
+from fuse_features import coverage_slice, export_windows, fuse_recordings, gsr_bad_gaps, main
 from recording_clock import CLOCK_SOURCE, ClockMetadata, metadata_path, verify_shared_clock
 
 
@@ -58,6 +58,21 @@ class FusionTests(unittest.TestCase):
             windows = fuse_recordings(self.xbox, gsr)
         self.assertEqual(windows[0].start_pc_s, 108.125)
         self.assertIn("2 GSR suspect sample intervals", stderr.getvalue())
+
+    def test_rolling_buffer_elapsed_disagreement_uses_true_origin_not_local_first(self):
+        true_origin = gsr_features.Sample(100.0, 5000, 500)
+        retained_first = gsr_features.Sample(110.0, 14550, 500)  # +0.45 s from true_origin.
+        latest = gsr_features.Sample(140.0, 45900, 500)  # -0.9 s from true_origin.
+        samples = [retained_first, latest]
+        # A trimmed rolling buffer's own first sample is not the stream's true origin.
+        # Measuring elapsed-disagreement against it (the old default) can falsely flag two
+        # samples that are each individually within tolerance of the real origin, since their
+        # disagreement from EACH OTHER can exceed the tolerance even when neither diverges
+        # from the true origin by more than it allows.
+        with self.assertRaisesRegex(ValueError, "clock timing is unreliable"):
+            gsr_bad_gaps(samples)
+        # Measuring against the stream's real origin (as RollingStream now does) does not raise.
+        self.assertEqual(gsr_bad_gaps(samples, true_origin), [1])
 
     def test_cli_requires_clock_evidence_before_loading_recordings(self):
         with (

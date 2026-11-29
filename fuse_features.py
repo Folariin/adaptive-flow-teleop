@@ -54,10 +54,19 @@ def coverage_slice(
     return slice(left, right)
 
 
-def gsr_bad_gaps(samples: Sequence[gsr_features.Sample]) -> list[int]:
+def gsr_bad_gaps(
+    samples: Sequence[gsr_features.Sample], origin: gsr_features.Sample | None = None,
+) -> list[int]:
+    """Flag suspect intervals; elapsed-disagreement is measured from `origin` if given.
+
+    A rolling buffer is periodically trimmed, so its own first retained sample drifts
+    forward over time. Passing the stream's true, un-trimmed first sample keeps this
+    check consistent with the equivalent per-sample check in `RollingStream.append`,
+    which always anchors to that same true first sample.
+    """
     if not samples:
         return []
-    first = samples[0]
+    first = origin if origin is not None else samples[0]
     bad_gaps = []
     for index, (previous, current) in enumerate(zip(samples, samples[1:]), start=1):
         pc_elapsed = current.pc_seconds - first.pc_seconds

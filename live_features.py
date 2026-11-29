@@ -73,7 +73,7 @@ class RollingStream:
         del self.timestamps[:left]
         del self.samples[:left]
         if self.is_gsr:
-            gaps = gsr_bad_gaps(self.samples)
+            gaps = gsr_bad_gaps(self.samples, self.first)
         else:
             gaps = [
                 i for i, (a, b) in enumerate(zip(self.timestamps, self.timestamps[1:]), 1)
@@ -170,11 +170,38 @@ def format_comparison(status, values, baseline: Baseline, *, gsr_reference=None)
     return "\n".join(lines)
 
 
+def _window_origin_stamp(stream: RollingStream) -> float:
+    return stream.first.pc_seconds if stream.is_gsr else stream.first.timestamp
+
+
+def _align_shared_window_origin(tails: dict) -> bool:
+    """Anchor both live streams to the shared origin offline fusion and replay use.
+
+    Each stream otherwise self-anchors to its own first sample as soon as it starts
+    (see `RollingStream.append`), which only matches `max(first_xbox, first_gsr)` when
+    both recordings happen to start at the same instant. A stream that has already
+    published a window keeps its existing anchor, since that result is already shown
+    and audited. Returns True once both streams are known, so the caller can stop
+    retrying.
+    """
+    gsr, xbox = tails.get("gsr"), tails.get("xbox")
+    if gsr is None or xbox is None or gsr.stream.first is None or xbox.stream.first is None:
+        return False
+    origin = max(_window_origin_stamp(gsr.stream), _window_origin_stamp(xbox.stream))
+    for tail in (gsr, xbox):
+        if tail.stream.latest is None:
+            samples = tail.stream.samples
+            tail.stream = RollingStream(tail.stream.is_gsr, window_origin=origin)
+            tail.stream.append(samples)
+    return True
+
+
 def monitor_task(directory: Path, baseline: Baseline, stop, publish, *, on_window=None, xbox_sources=None) -> None:
     tails = {}
     verified = None
     previous = None
     association_warnings = []
+    aligned = False
     while not stop.is_set():
         results = {}
         gsr_paths = sorted(directory.glob("gsr_*.csv"))
@@ -214,6 +241,8 @@ def monitor_task(directory: Path, baseline: Baseline, stop, publish, *, on_windo
             results[name] = format_comparison(*result, baseline)
             if name == "xbox" and association_warnings:
                 results[name] += "\n" + "\n".join(association_warnings)
+        if not aligned:
+            aligned = _align_shared_window_origin(tails)
         if results != previous:
             publish(results)
             previous = results

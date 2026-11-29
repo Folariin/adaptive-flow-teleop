@@ -7,7 +7,7 @@ from unittest.mock import patch
 import features
 import gsr_features
 from experiment_session import Baseline, Summary
-from fuse_features import fuse_recordings
+from fuse_features import fuse_recordings, gsr_bad_gaps
 from live_features import CsvTail, RollingStream, format_comparison, monitor_task
 
 
@@ -65,6 +65,32 @@ class LiveTests(unittest.TestCase):
             stream.append([gsr_features.Sample(100, 125, 600)])
         with self.assertRaisesRegex(ValueError, "clocks disagree"):
             stream.append([gsr_features.Sample(102, 125, 600)])
+
+    def test_update_does_not_falsely_raise_after_trimming_moves_the_local_first_sample(self):
+        origin_pc, origin_arduino = 100.0, 5000
+
+        def disagreement_from_origin(x):
+            # Disagreement from the true origin sample (x=0, where this is 0 by definition):
+            # rises quickly then drifts back down, while never itself exceeding tolerance.
+            return 0.475 * x if x <= 2.0 else 0.95 - 0.05 * (x - 2.0)
+
+        rows = []
+        x = 0.0
+        while x <= 40.0 + 1e-9:
+            elapsed = x - disagreement_from_origin(x)
+            rows.append(gsr_features.Sample(origin_pc + x, origin_arduino + round(elapsed * 1000), 500))
+            x += 0.125
+        stream = RollingStream(True)
+        # Every individual sample is within the 1-second tolerance of the stream's true origin.
+        stream.append(rows)
+        status, values = stream.update(140.0)
+        self.assertIsNotNone(values, status)
+        # The window advance trims the buffer, so its own first retained sample now disagrees
+        # with the stream's true origin. Using it as the elapsed-disagreement anchor (the old
+        # default) falsely reports unreliable clock timing, even though nothing is actually
+        # wrong with the recording -- which is what used to permanently freeze live monitoring.
+        with self.assertRaisesRegex(ValueError, "clock timing is unreliable"):
+            gsr_bad_gaps(stream.samples)
 
     def test_live_comparison_uses_saved_scales(self):
         baseline = Baseline("P001", "baseline_test", 3, {

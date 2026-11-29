@@ -77,6 +77,60 @@ class LiveMonitorTests(unittest.TestCase):
                 self.assertIn("Coverage OK", status)
                 self.assertEqual(values, {key: getattr(expected, key) for key in values})
 
+    def test_live_windows_use_shared_origin_like_offline_fusion(self):
+        # GSR starts recording at pc=100.0 (8 Hz); Xbox is attached 2 seconds later (16 Hz),
+        # matching the documented GSR-first workflow. Offline fusion/replay anchor shared
+        # windows at max(first_gsr, first_xbox) = 102.0; live monitoring must match instead
+        # of letting GSR self-anchor its own windows at its earlier start time, 100.0.
+        gsr_rows = [(100 + i / 8, i * 125, 600) for i in range(320)]
+        xbox_rows = [(102 + i / 16, 0, 0, 0, 0, 0, 0, 0, 0) for i in range(608)]
+        gsr_bytes = recording(gsr_features.COLUMNS, gsr_rows)
+        xbox_bytes = recording(features.REQUIRED_COLUMNS, xbox_rows)
+        offline_gsr = gsr_features.read_samples(io.StringIO(gsr_bytes.decode()), Path("gsr.csv"))
+        offline_xbox = features.read_samples(io.StringIO(xbox_bytes.decode()))
+        expected = fuse_recordings(offline_xbox, offline_gsr)[0]
+
+        snapshots = {
+            "gsr_test.csv": recording(gsr_features.COLUMNS, gsr_rows[:40]),
+            "controller_inputs_test.csv": recording(features.REQUIRED_COLUMNS, xbox_rows[:40]),
+        }
+
+        def open_file(path, *args, **kwargs):
+            return io.BytesIO(snapshots[path.name])
+
+        root = Path("task")
+        gsr_path = root / "gsr_test.csv"
+        xbox_path = Path("controller_inputs_test.csv")
+        source = XboxSource()
+        source.set(xbox_path)
+        stop = threading.Event()
+        windows = {"gsr": [], "xbox": []}
+
+        def on_window(name, tail, result):
+            if result[1] is not None:
+                windows[name].append(tail.rolling.last_window[:2])
+
+        steps = iter([
+            lambda: snapshots.update({"gsr_test.csv": gsr_bytes, "controller_inputs_test.csv": xbox_bytes}),
+            lambda: stop.set(),
+        ])
+
+        def wait(_seconds):
+            next(steps, stop.set)()
+            return False
+
+        with (
+            patch.object(Path, "glob", return_value=[gsr_path]),
+            patch.object(Path, "open", open_file),
+            patch("live_features.verify_shared_clock"),
+            patch("live_features.time.perf_counter", return_value=140),
+            patch.object(stop, "wait", side_effect=wait),
+        ):
+            monitor_task(root, self.baseline, stop, lambda result: None, on_window=on_window, xbox_sources=source)
+
+        self.assertEqual(windows["gsr"][0], (expected.start_pc_s, expected.end_pc_s))
+        self.assertEqual(windows["xbox"][0], (expected.start_pc_s, expected.end_pc_s))
+
     def test_delayed_xbox_discovery_does_not_block_gsr(self):
         source = XboxSource()
         root = Path("task")
