@@ -1,5 +1,23 @@
 # adaptive-flow-teleop
 
+## Current workflow and audit
+
+Current defaults are Method A (whole-baseline raw-sample mean), 30-second windows,
+5-second stride and inclusive ±5 ADC neutral tolerance. ADC decrease below -5
+shows HIGH candidate; increase above +5 shows LOW candidate. These are unvalidated
+experimental hypotheses. Signal quality, temporal persistence, confirmed evidence
+and adaptation eligibility are separate. All experimental outputs remain ineligible
+for adaptation. See [CODEBASE_AUDIT.md](CODEBASE_AUDIT.md) for the current architecture,
+verified fixes, research/hardware limits and pilot-readiness assessment.
+
+For baseline collection use **Prepare / Stabilize GSR**, then **Begin Baseline**;
+stabilization is not part of the 120-second baseline. The GSR serial connection
+stays open through the file handover. See [GSR_STABILIZATION.md](GSR_STABILIZATION.md).
+Current reliability and category-first display details are in
+[GSR_RELIABILITY.md](GSR_RELIABILITY.md). Later sections explicitly labelled legacy
+refer to earlier optional modes, not the current experimental presets.
+
+
 ## Offline controller analysis
 
 Run these commands from the repository root with a CSV recorded by
@@ -36,9 +54,11 @@ joystick axes against elapsed time. The plot uses the full recording.
 
 Connect the Grove GSR sensor to A0. Open
 [`gsr_sensor/gsr_sensor.ino`](gsr_sensor/gsr_sensor.ino) in Arduino IDE,
-select **Arduino Uno** and **COM6**, and click **Upload**. If Arduino IDE asks
-for a board package, install **Arduino AVR Boards**. Close the Serial
-Monitor and Serial Plotter before running the logger from the repository root.
+select **Arduino UNO Q** with the Arduino Q/Zephyr core and the actual serial
+port (currently COM6), and upload. The local target is `arduino:zephyr:unoq`.
+For the separately supported legacy Uno Rev3, use **Arduino Uno** with the AVR
+core instead; do not select the AVR target for UNO Q. Close Serial Monitor and
+Serial Plotter before starting Python.
 
 ```powershell
 python -m pip install pyserial
@@ -153,11 +173,14 @@ task. The app starts and stops GSR on COM6. It displays readiness after the
 Arduino handshake and stable GSR sampling, and stores GSR diagnostics in
 `gsr_process.log` in each session folder.
 
-1. Select **Start Baseline**. Once GSR is recording, the operator manually
+1. Select **Prepare / Stabilize GSR**, inspect at least 60 seconds of ADC trend,
+   and choose **Begin Baseline** when ready. An unstable-signal override is recorded.
+   Once the separate baseline CSV is recording, the operator manually
    starts `python xbox_controller.py` in a separate terminal and runs the
    standardized, familiar teleoperation task. Xbox capture is coupled to
    robot control, so the app leaves both startup and shutdown to the operator.
-2. Capture at least 40 seconds of clean overlap to get three complete
+2. The baseline target is 120 seconds, excluding preparation. At least 40 seconds
+   of clean overlap are still needed for three complete
    30-second windows with a 5-second step. Press **B** to close the Xbox
    capture, then select **Stop & Save Baseline** in the app and choose the
    closed Xbox CSV. Keep its clock sidecar beside it.
@@ -172,15 +195,17 @@ the existing shared-clock and coverage checks to produce `fused_features.csv`.
 Baseline sessions save `baseline_profile.json`. Task sessions save
 `task_comparison.csv` and a snapshot of the baseline used.
 
-The baseline describes valid overlapping windows from the familiar task. It
+The baseline uses valid overlapping windows from the familiar task for joystick statistics. It
 stores each feature's count, arithmetic mean, median, population standard
 deviation, median absolute deviation (MAD), and interquartile range. Task
 results include the difference from the baseline mean, the difference divided
 by the population standard deviation, and a robust deviation from the median
 divided by `1.4826 × MAD`. Normalized fields are blank when the baseline has
 fewer than three valid values for that feature or the relevant scale is zero.
-The overlapping windows are descriptive observations. GSR values remain raw
-ADC counts, and the comparisons provide no workload or arousal classification.
+GSR comparisons in current reports use the whole raw-baseline summary and explicitly
+name the reference. Overlapping windows are descriptive, dependent observations.
+GSR values remain raw ADC counts; experimental candidate labels are not validated
+physiological arousal or workload classifications.
 
 During a main task, wait for **GSR is recording**, click **Copy Task Xbox
 Command**, and paste the command into the terminal where you normally run
@@ -290,7 +315,7 @@ The diagnostic mean, signed delta, slope, and variability describe raw ADC
 readings. The sign indicates the direction of count change and carries no
 established physiological interpretation for this setup.
 
-### Experimental GSR interpretation in replay
+### Legacy conservative GSR interpretation in replay
 
 Run `python experiment_controller.py`, open **Replay Session**, and choose
 the participant baseline profile and concurrent GSR and Xbox CSVs as usual.
@@ -300,7 +325,8 @@ For P001, use `baseline_used.json` and the GSR CSV in
 baseline session. Keep that session directory with the profile when moving
 the recordings. Missing baseline diagnostics produce uncertainty.
 
-Leave **GSR interpretation rules** blank to inspect the conservative default.
+Choose **Conservative** to inspect the legacy conservative mode; the current
+Experimental heuristic preset instead uses the raw-ADC Method A rules above.
 The GSR interpretation panel displays the current mean in ADC counts, the
 saved profile mean, the signed difference, the normalized deviation, and
 the evidence behind its state. Each replay writes a separate
@@ -350,7 +376,7 @@ assess errors and the uncertainty rate on held-out sessions. Calibration
 establishes the electrical response, while the experimental comparison is
 needed to assess whether the candidate labels support an arousal claim.
 
-### Joystick change detection in replay
+### Legacy conservative joystick change detection in replay
 
 Run `python experiment_controller.py` and open **Replay Session**. For the
 saved P001 task, select `baseline_used.json` and the GSR CSV from
@@ -419,3 +445,232 @@ demand and task strategy can also alter these features.
 
 Run the targeted tests with
 `python -B -m unittest -v test_joystick_interpretation test_replay_session test_gsr_interpretation test_live_features test_fuse_features`.
+
+### Verify live monitoring during a hardware task
+
+Launch the updated application with `python experiment_controller.py` from
+this repository. Select the participant with the saved baseline. Optional
+**GSR Rules** and **Joystick Rules** buttons select the same JSON rule formats
+used in replay. The default Experimental heuristic settings display candidate outputs with
+separate quality and uncertainty information; Conservative remains available.
+
+1. Close Arduino Serial Monitor and click **Start Task**. Wait for stable GSR
+   capture. The GSR feature panel counts down toward its first window.
+2. Click **Copy Task Xbox Command** and run the command in the terminal with
+   the LeRobot environment. Its `--live-output-dir` directs the active Xbox
+   CSV to the task's `xbox_live/` directory for automatic discovery. If you
+   already launched the usual `python xbox_controller.py` command, use
+   **Attach Active Xbox CSV** and choose the file named in that terminal.
+   The clock sidecar must be beside it.
+3. After about 30 seconds of valid GSR samples, confirm a GSR window appears
+   while the task is running, even if Xbox has not started. About 30 seconds
+   after Xbox capture starts, its own window appears. Check that each stream's
+   displayed window end advances by five seconds. Allow roughly one second
+   for file flushing and polling. Scroll the main window to see the two
+   experimental interpretation panels.
+4. Verify GSR shows the calculated candidate separately from reliability,
+   with confirmed evidence and adaptation eligibility set to NO. In Conservative
+   mode, missing calibration or mapping should instead explain uncertainty. Inspect the separate
+   `live_gsr_interpretation.jsonl` and `live_joystick_interpretation.jsonl`
+   files in the task directory for window measurements, rules, source CSV
+   paths, and decisions.
+5. Press **B** to stop Xbox. If you leave GSR running briefly, the Xbox display
+   reports stale samples while GSR continues updating. Then click
+   **Stop & Analyze Task**, choose the closed Xbox CSV, and inspect the usual
+   offline result.
+
+Both loggers periodically flush their CSV buffers while capturing. Xbox now
+does this for the ordinary manual command as well as `--live-output-dir`.
+The live reader retains partial rows until a newline arrives and retries
+temporary file access failures. It reads and analyzes on a background thread.
+Separate panels report waiting, clock verification failures, gaps, or stale
+samples. Live windows remain anchored independently to each stream's first
+sample. Offline common-window bounds can differ. Their feature calculations
+agree when the sample selection and bounds match.
+
+The earlier live monitor only discovered Xbox files in `xbox_live/` and
+had no live interpretation callbacks. Launching the ordinary Xbox command
+therefore needed a later manual CSV import for offline results. The current
+attachment control addresses file discovery, and live callbacks process and
+audit each completed window using the same interpretation modules as replay.
+
+### Current experimental presets and legacy compatibility
+
+Live and replay default to **Experimental heuristic**, loading
+`config/gsr_experimental.json` and `config/joystick_experimental.json` in
+`baseline_comparison` mode. GSR compares the whole raw-baseline mean with a
+30-second task mean using ±5 ADC, with local/overall/shape quality checks.
+Quality failures keep observed changes visible but mark interpretation unreliable.
+Joystick uses feature-specific tolerances `max(2 × baseline feature SD, minimum)`
+and two-of-three voting; idle is monitored without voting. See
+[DETECTION_COMPARISON.md](DETECTION_COMPARISON.md) and
+[GSR_RELIABILITY.md](GSR_RELIABILITY.md) for the explicit experimental assumptions.
+
+Persistence requires three consecutive 5-second updates, including return to
+baseline-like. This is temporal consistency only, not physiological confirmation.
+Stale/invalid data reset the sequence. Candidate labels, quality, evidence status,
+and adaptation eligibility must not be conflated. Each pathway has its own audit.
+
+Earlier `experimental_heuristic` z-score modes and conservative custom rules remain
+available for historical compatibility. The z fields retained in preset schemas
+apply to those older modes; they do not replace Method A's ±5 ADC tolerance or the
+current joystick feature-specific tolerances. Mean/median and ±2 comparisons are
+offline-only evaluations in [GSR_REFERENCE_EVALUATION.md](GSR_REFERENCE_EVALUATION.md).
+No thresholds are automatically selected from their results.
+
+## Optional provisional resistance and conductance conversion
+
+`gsr_conversion.py` reads saved GSR CSVs and exports new derived files under
+`analysis/`. The configuration is independent of the interpretation rule
+files. This offline command preserves each original raw ADC and timestamp
+field in a derived sample CSV. It also exports 30-second windows at five-second
+steps and a metadata JSON containing calibration details, declared recording
+resolutions, source hashes, the formula, and diagnostic results.
+
+The preliminary check used an Arduino UNO Q, Grove GSR v1.2, a Seeed Base
+Shield v2.1 at 3.3 V, and 10-bit ADC output. The user observed unworn electrodes
+at 649 counts, worn electrodes at about 495–570, and a return to 649 after
+removal. `config/gsr_calibration_provisional.json` records these observations.
+The reference C = 649 is provisional. That check has not established Seeed's
+potentiometer-minimum calibration condition.
+
+Seeed describes an unworn-electrode procedure that adjusts the potentiometer
+to minimize output and records that output as the reference. Repeat and
+document the unworn/worn/removed observations, ADC resolution and reference
+voltage, supply/shield voltage, sensor identity, potentiometer position, and
+the actual logging sketch. Changing those conditions requires a new
+compatibility assessment. Conversion uses the published formula in the
+10-bit count domain. [Seeed Grove GSR documentation](https://wiki.seeedstudio.com/Grove-GSR_Sensor/)
+
+```text
+R_ohms = ((1024 + 2*A) * 10000) / (C - A)
+G_microsiemens = 1000000 / R_ohms
+```
+
+The logging sketch, `gsr_sensor/gsr_sensor.ino`, now explicitly selects
+10-bit output with `analogReadResolution(10)` for an Arduino UNO Q Zephyr
+build. It samples A0 every 125 ms. An AVR Uno build retains its native
+10-bit scale, since that core has no resolution setter. Other board targets
+are rejected at compile time until their acquisition setup is defined.
+The installed local core was confirmed as Arduino Q Boards 1.0.0, with
+FQBN `arduino:zephyr:unoq`. That core previously defaulted to 10-bit, but
+historical CSV counts alone cannot establish which firmware acquired them.
+The UNO Q supports selectable ADC resolution and a default 3.3 V ADC
+reference. Verify the deployed sketch and core configuration.
+[UNO Q ADC documentation](https://docs.arduino.cc/tutorials/uno-q/user-manual/)
+
+Run the following only for files whose acquisition settings you have checked
+against the provisional calibration setup.
+
+```powershell
+python gsr_conversion.py "data/compatible_task.csv" --calibration "config/gsr_calibration_provisional.json" --recording-adc-bits 10 --baseline "data/compatible_baseline.csv" --baseline-adc-bits 10
+python -B -m unittest -v test_gsr_conversion test_gsr_features test_gsr_diagnostics
+```
+
+The bit arguments declare acquisition settings that the CSV cannot verify.
+Omitting either declaration makes that recording's conversion unavailable.
+Unsupported bit depths, missing or invalid calibration settings, out-of-range
+counts, and A ≥ C are explicitly rejected or flagged. The implementation
+does not scale higher-resolution values into the 10-bit formula. At A = C
+the equation is singular. Above C it gives a nonphysical result, so both
+estimated values are blank. Raw counts remain available in the derived output.
+
+Every individual sample is converted before arithmetic averaging. Converting
+the average ADC value would generally give a different result. A window with
+any invalid conversion, identifiable missing sample interval, clock problem,
+or ADC-rail reading gets a blank estimated conductance mean and explicit
+flags. Diagnostic coverage measures the observed usable time span relative
+to the nominal window. The optional baseline reference averages all individual
+converted baseline samples, and task differences are window mean minus that
+reference, in estimated microsiemens. Invalid baseline rows, suspect timing,
+rail readings, or a baseline shorter than 30 seconds suppress the reference.
+Existing raw ADC window fields are included alongside the estimates.
+
+Old DEV001 and P001 recordings were collected before these UNO Q calibration
+details were established. A later C = 649 reading cannot establish that their
+sensor, gain setting, supply voltage, ADC reference, or resolution matched.
+Their raw ADC analysis remains available. Any exploratory conversion of old
+files needs a documented compatibility justification. The metadata continues
+to label all resulting quantities as provisional, including when bit depths
+are declared.
+
+Electrodermal activity reflects sympathetic control of sweat-gland activity
+and relates to several emotional and cognitive processes. A conductance
+change alone cannot identify mental workload or its cause. Tonic skin
+conductance level (SCL) describes slower level variation; phasic skin
+conductance responses (SCRs) describe transient responses. These exported
+window means are exploratory estimated conductance summaries. No tonic/phasic
+decomposition or SCR detection is performed. [Critchley (2002)](https://pubmed.ncbi.nlm.nih.gov/11954558/)
+
+The Grove voltage output, adjustable gain, nickel contacts, provisional
+reference, roughly 8 Hz sampling, and possible pressure/contact artifacts
+limit interpretation. Absolute accuracy and response dynamics require
+independent calibration and evaluation for this hardware. The measurement
+and calibration recommendations in Boucsein et al. guide that evaluation;
+they do not establish validation of this setup or the joystick heuristics.
+Raw ADC interpretation continues through its existing rules. Any proposal
+to replace its normalization or direction with conductance-based rules
+requires a separate decision. [Boucsein et al. (2012)](https://doi.org/10.1111/j.1469-8986.2012.01384.x)
+
+### Acquisition metadata for new GSR sessions
+
+Upload the updated `gsr_sensor/gsr_sensor.ino` to **Arduino UNO Q** using
+the installed **Arduino Q Boards** package. The sketch must be uploaded
+again for the explicit ADC configuration and metadata report to take effect.
+Close Serial Monitor before running the existing logger or experiment app.
+
+```powershell
+python gsr_logger.py --port COM6 --baud 9600
+python -B -m unittest discover -v
+```
+
+START, ACK, DATA, and STOP keep their existing formats. After the matching
+ACK, updated firmware also sends the optional session-tagged line
+`META,<session-id>,10,125,uno_q,zephyr`. The Python logger consumes this
+report separately from samples. New captures get a
+`gsr_*.acquisition.json` sidecar alongside the existing CSV and clock
+sidecar. It records the reported board, core family, 10-bit count limits,
+125 ms sampling interval, session ID, port, and baud. The report originates
+from the running sketch, so Python does not infer ADC configuration from
+the range of received values.
+
+When the matching firmware report is received, metadata status is
+`firmware_reported`. If an older sketch supplies no report, capture still
+works and the sidecar explicitly records `unverified` with unknown ADC
+settings. Missing sidecars on historical recordings also mean unverified.
+No metadata is backfilled onto historical recordings.
+
+The count scale report does not verify the ADC reference voltage, supply
+voltage, potentiometer setting, or the provisional C = 649 calibration.
+Those remain separate acquisition/calibration checks. The converter still
+uses explicit bit-depth declarations for each input file, and its formula
+and classification rules have not been changed.
+
+### GSR stabilization before baseline
+
+Baseline collection now begins with **Prepare / Stabilize GSR**, followed by an
+explicit **Begin Baseline** action. See [GSR_STABILIZATION.md](GSR_STABILIZATION.md)
+for Grove sensor testing, the rolling 60-second drift/SD screen, configurable
+experimental limits, preserved warnings, and the unchanged manual Xbox workflow.
+
+### Auditing GSR baseline references
+
+See [GSR_BASELINE_METHODS.md](GSR_BASELINE_METHODS.md) for the corrected report
+reference, experimental nonlinear-baseline diagnostics, and offline comparison
+of whole-mean, final-segment and trend references. The production GSR method
+remains the whole-baseline raw mean; alternatives are not selected automatically.
+
+### GSR quality now affects interpretation reliability
+
+Live and replay now apply the experimental local-drift, first/final segment and
+non-monotonicity diagnostics to reliability. ADC observations remain visible;
+poor-quality interpretations are explicitly unreliable/provisional and are not
+confirmed evidence or adaptation-eligible. See [GSR_RELIABILITY.md](GSR_RELIABILITY.md).
+
+### GSR follow-up investigations and phase metadata
+
+New GUI recordings retain the current process-per-capture workflow and add
+`.phase.json` files with original sample bounds, identifiers and clock-verified
+baseline/task sample gaps. They do not claim continuous acquisition across the
+unrecorded interval. Median/median, threshold sweeps and Xbox-only baselines remain
+non-production evaluations. See [GSR_FOLLOWUP_AUDIT.md](GSR_FOLLOWUP_AUDIT.md).

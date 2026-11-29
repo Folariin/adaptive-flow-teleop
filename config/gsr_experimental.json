@@ -1,0 +1,11 @@
+{
+  "mode": "baseline_comparison",
+  "direction": "lower_counts",
+  "direction_evidence": "Unverified demonstration assumption: decreasing ADC counts correspond to increasing electrodermal activation.",
+  "baseline_band_abs_z": 2.0,
+  "candidate_abs_z": 2.0,
+  "max_baseline_abs_drift_raw_per_s": 0.1,
+  "min_coverage_percent": 98,
+  "consecutive_windows": 3,
+  "adc_tolerance": 5.0
+}

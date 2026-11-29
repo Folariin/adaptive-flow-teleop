@@ -227,7 +227,7 @@ def main():
                 lt, rt, int(x_pressed), int(rb_pressed),
                 *target.values(),
             ))
-            if args.live_output_dir is not None and loop_start - last_flush >= 0.5:
+            if loop_start - last_flush >= 0.5:
                 log_file.flush()
                 last_flush = loop_start
 

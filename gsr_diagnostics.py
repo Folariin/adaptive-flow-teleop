@@ -29,6 +29,8 @@ def read_diagnostic_recording(path: Path) -> Recording:
         rows = csv.DictReader(stream, strict=True)
         if not set(COLUMNS).issubset(rows.fieldnames or ()):
             raise ValueError(f"{path}: expected columns {', '.join(COLUMNS)}")
+        if len(rows.fieldnames) != len(set(rows.fieldnames)):
+            raise ValueError(f"{path}: duplicate CSV column names.")
         for row in rows:
             try:
                 pc = float(row[COLUMNS[0]])
@@ -41,6 +43,8 @@ def read_diagnostic_recording(path: Path) -> Recording:
                 continue
             previous = pc
             try:
+                if None in row:
+                    raise ValueError("extra CSV fields")
                 raw = int(row[COLUMNS[2]])
                 if not 0 <= raw <= 1023:
                     raise ValueError

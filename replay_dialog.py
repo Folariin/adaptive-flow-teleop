@@ -9,6 +9,7 @@ from pathlib import Path
 from tkinter import filedialog, ttk
 
 from replay_session import load_replay
+from rule_presets import EXPERIMENTAL, NOTICE, RULE_OPTIONS, preset_path
 
 
 class ReplayDialog(tk.Toplevel):
@@ -37,7 +38,19 @@ class ReplayDialog(tk.Toplevel):
             variable = tk.StringVar()
             self.sources.append(variable)
             ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", padx=(0, 8))
-            entry = ttk.Entry(frame, textvariable=variable, width=62)
+            if row >= 5:
+                source = "gsr" if row == 5 else "joystick"
+                variable.set(str(preset_path(source, EXPERIMENTAL)))
+                selected = tk.StringVar(value=EXPERIMENTAL)
+                entry = ttk.Combobox(frame, textvariable=selected, values=RULE_OPTIONS, state="readonly", width=59)
+                entry.bind("<<ComboboxSelected>>", lambda _event, v=variable, s=selected, n=source:
+                           v.set(str(preset_path(n, s.get()) or "")))
+                if row == 5:
+                    self.gsr_selection = selected
+                else:
+                    self.joystick_selection = selected
+            else:
+                entry = ttk.Entry(frame, textvariable=variable, width=62)
             entry.grid(row=row, column=1, sticky="ew", pady=2)
             button = ttk.Button(
                 frame, text="Browse", command=lambda v=variable, ext=extension: self.browse(v, ext)
@@ -53,17 +66,18 @@ class ReplayDialog(tk.Toplevel):
         self.stop_button = ttk.Button(controls, text="Stop", command=self.stop)
         for button in (self.start_button, self.pause_button, self.resume_button, self.stop_button):
             button.pack(side="left", padx=(0, 6))
-        ttk.Label(frame, textvariable=self.status, wraplength=680).grid(row=8, columnspan=3, sticky="w")
-        ttk.Progressbar(frame, variable=self.progress, maximum=100).grid(row=9, columnspan=3, sticky="ew", pady=5)
+        ttk.Label(frame, text=NOTICE, wraplength=680).grid(row=8, columnspan=3, sticky="w")
+        ttk.Label(frame, textvariable=self.status, wraplength=680).grid(row=9, columnspan=3, sticky="w")
+        ttk.Progressbar(frame, variable=self.progress, maximum=100).grid(row=10, columnspan=3, sticky="ew", pady=5)
         self.panels = []
-        for row, title in enumerate(("GSR (raw ADC counts)", "Joystick behaviour"), start=10):
+        for row, title in enumerate(("GSR (raw ADC counts)", "Joystick behaviour"), start=11):
             panel = ttk.LabelFrame(frame, text=title, padding=6)
             panel.grid(row=row, columnspan=3, sticky="ew", pady=3)
             value = tk.StringVar(value="Waiting for replay.")
             self.panels.append(value)
             ttk.Label(panel, textvariable=value, font=("Consolas", 9), wraplength=680, justify="left").pack(anchor="w")
         interpretations = ttk.Frame(frame)
-        interpretations.grid(row=12, columnspan=3, sticky="nsew")
+        interpretations.grid(row=13, columnspan=3, sticky="nsew")
         self.interpretations = []
         for column, source in enumerate(("GSR", "Joystick")):
             interpretations.columnconfigure(column, weight=1, uniform="interpretation")
@@ -75,30 +89,38 @@ class ReplayDialog(tk.Toplevel):
             output.pack(side="left", fill="both", expand=True)
             scroll.pack(side="right", fill="y")
             self.interpretations.append(output)
-        self.show_interpretations("Waiting for replay.", "Waiting for replay.")
+        self.show_interpretations("No valid prediction · Waiting for replay.", "Waiting for replay.")
         self.refresh()
         self.audit_location = tk.StringVar()
-        ttk.Label(frame, textvariable=self.audit_location, wraplength=680).grid(row=13, columnspan=3, sticky="w")
+        ttk.Label(frame, textvariable=self.audit_location, wraplength=680).grid(row=14, columnspan=3, sticky="w")
         self.timer = self.after(100, self.poll)
 
     def show_interpretations(self, *messages):
-        for output, message in zip(self.interpretations, messages):
+        for index, (output, message) in enumerate(zip(self.interpretations, messages)):
             if output.get("1.0", "end-1c") != message:
                 output.configure(state="normal")
                 output.delete("1.0", "end")
                 output.insert("1.0", message)
+                if index == 0:
+                    output.tag_configure("prediction_heading", font=("Consolas", 12, "bold"))
+                    output.tag_add("prediction_heading", "1.0", "1.end")
                 output.configure(state="disabled")
 
     def browse(self, variable, extension):
         path = filedialog.askopenfilename(parent=self, filetypes=[(extension.upper(), f"*.{extension}")])
         if path:
             variable.set(path)
+            if variable is self.sources[5]:
+                self.gsr_selection.set(Path(path).name)
+            elif variable is self.sources[6]:
+                self.joystick_selection.set(Path(path).name)
 
     def refresh(self):
         active = self.session is not None and not self.session.finished
         running = active and self.session.started_at is not None
         for widget in (*self.inputs, self.start_button):
-            widget.configure(state="disabled" if active or self.loading else "normal")
+            available = "readonly" if isinstance(widget, ttk.Combobox) else "normal"
+            widget.configure(state="disabled" if active or self.loading else available)
         self.pause_button.configure(state="normal" if running else "disabled")
         self.resume_button.configure(state="normal" if active and not running else "disabled")
         self.stop_button.configure(state="normal" if active else "disabled")
@@ -114,7 +136,7 @@ class ReplayDialog(tk.Toplevel):
         self.audit_location.set("")
         for panel in self.panels:
             panel.set("Waiting for replay.")
-        self.show_interpretations("Waiting for replay.", "Waiting for replay.")
+        self.show_interpretations("No valid prediction · Waiting for replay.", "Waiting for replay.")
         self.status.set("Reading files and verifying shared clock.")
         self.refresh()
 
@@ -140,7 +162,7 @@ class ReplayDialog(tk.Toplevel):
         self.progress.set(0)
         for panel in self.panels:
             panel.set("Replay stopped.")
-        self.show_interpretations("Replay stopped.", "Replay stopped.")
+        self.show_interpretations("No valid prediction · Replay stopped.", "Replay stopped.")
         self.refresh()
 
     def poll(self):
@@ -167,6 +189,7 @@ class ReplayDialog(tk.Toplevel):
             self.status.set(
                 f"{state} · {session.baseline.participant_id} · "
                 f"{session.position:.1f} / {session.duration:.1f} s · PC {session.first_pc + session.position:.3f} s"
+                + ("\n" + "\n".join(getattr(session,"association_warnings",[])) if getattr(session,"association_warnings",[]) else "")
             )
             if session.finished:
                 self.refresh()

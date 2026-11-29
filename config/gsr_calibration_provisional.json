@@ -1,0 +1,7 @@
+{
+  "reference_adc": 649,
+  "adc_bits": 10,
+  "calibration_id": "UNO-Q_Grove-v1.2_unworn-649_provisional",
+  "hardware_notes": "User-reported Arduino UNO Q, Grove GSR v1.2, Seeed Base Shield v2.1 at 3.3V; separate 10-bit calibration check: unworn 649, worn about 495–570, removed 649. Potentiometer-minimum calibration and compatibility with the actual logging sketch remain unverified.",
+  "reference_status": "provisional"
+}

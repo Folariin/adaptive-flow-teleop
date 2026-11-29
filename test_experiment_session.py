@@ -111,7 +111,10 @@ class SessionIntegrationTests(unittest.TestCase):
                 (102 + i / 8, i * 125, 400 + i) for i in range(361)
             ])
             gsr_before = gsr.read_bytes()
-            profile_path = analyze_session(baseline_session, xbox, None, self.fail)
+            warnings = []
+            profile_path = analyze_session(baseline_session, xbox, None, warnings.append)
+            self.assertTrue(any("drift" in warning for warning in warnings))
+            self.assertTrue((baseline_session.directory / "baseline_gsr_quality.json").exists())
             self.assertEqual(profile_path.name, BASELINE_FILENAME)
             self.assertEqual(xbox.read_bytes(), before)
             self.assertEqual(gsr.read_bytes(), gsr_before)
@@ -125,7 +128,9 @@ class SessionIntegrationTests(unittest.TestCase):
             self.write_recording(task_gsr, gsr_features.COLUMNS, [
                 (103 + i / 8, i * 125, 700) for i in range(241)
             ])
-            output = analyze_session(task_session, xbox, baseline, self.fail)
+            association_warnings = []
+            output = analyze_session(task_session, xbox, baseline, association_warnings.append)
+            self.assertTrue(any("identity unavailable" in warning for warning in association_warnings))
             with output.open(newline="", encoding="utf-8") as stream:
                 row, = csv.DictReader(stream)
             self.assertEqual(row["baseline_session"], baseline_session.directory.name)

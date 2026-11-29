@@ -54,12 +54,16 @@ def read_samples(stream, path: Path) -> list[Sample]:
     reader = csv.DictReader(stream, strict=True)
     if not reader.fieldnames:
         raise ValueError(f"{path}: recording is empty.")
+    if len(reader.fieldnames) != len(set(reader.fieldnames)):
+        raise ValueError(f"{path}: duplicate CSV column names.")
     missing = [column for column in COLUMNS if column not in reader.fieldnames]
     if missing:
         raise ValueError(f"{path}: missing required columns: {', '.join(missing)}")
 
     for row in reader:
         location = f"{path}, line {reader.line_num}"
+        if None in row:
+            raise ValueError(f"{location}: extra CSV fields.")
         try:
             sample = Sample(float(row[COLUMNS[0]]), int(row[COLUMNS[1]]), int(row[COLUMNS[2]]))
         except (TypeError, ValueError) as error:

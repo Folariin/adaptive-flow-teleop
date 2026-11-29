@@ -70,11 +70,15 @@ def read_samples(recording) -> list[Sample]:
     reader = csv.DictReader(recording, strict=True)
     if not reader.fieldnames:
         raise ValueError("The recording is empty.")
+    if len(reader.fieldnames) != len(set(reader.fieldnames)):
+        raise ValueError("Duplicate CSV column names.")
     missing = [column for column in REQUIRED_COLUMNS if column not in reader.fieldnames]
     if missing:
         raise ValueError(f"Missing required columns: {', '.join(missing)}")
 
     for row in reader:
+        if None in row:
+            raise ValueError(f"Line {reader.line_num}: extra CSV fields.")
         values = {}
         for column in REQUIRED_COLUMNS:
             try:
@@ -85,6 +89,12 @@ def read_samples(recording) -> list[Sample]:
                 raise ValueError(f"Line {reader.line_num}: {column} must be finite.")
             values[column] = value
 
+        if any(abs(values[column])>1 for column in AXIS_COLUMNS):
+            raise ValueError(f"Line {reader.line_num}: processed joystick axes must be within [-1,1].")
+        if any(not 0<=values[column]<=1 for column in ("lt","rt")):
+            raise ValueError(f"Line {reader.line_num}: trigger values must be within [0,1].")
+        if any(values[column] not in (0,1) for column in ("x_pressed","rb_pressed")):
+            raise ValueError(f"Line {reader.line_num}: button states must be 0 or 1.")
         axes = tuple(values[column] for column in AXIS_COLUMNS)
         idle = not any((*axes, values["lt"], values["rt"], values["x_pressed"], values["rb_pressed"]))
         samples.append(Sample(values["perf_counter_s"], axes, idle))

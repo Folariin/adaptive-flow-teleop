@@ -19,6 +19,7 @@ STALE = b"b" * 32
 ACK = b"ACK," + SESSION + b"\r\n"
 START = b"START," + SESSION + b"\n"
 STOP = b"STOP," + SESSION + b"\n"
+META = b"META," + SESSION + b",10,125,uno_q,zephyr\n"
 
 
 def data(payload, session=SESSION):
@@ -67,7 +68,7 @@ class GsrLoggerTests(unittest.TestCase):
 
     def run_mock_logger(
         self, args, chunks, pc_times=None, startup_lines=(ACK,), stop_error=None,
-        stable_at=(10.0, 54787), expected_discarded=3,
+        stable_at=(10.0, 54787), expected_discarded=3, acquisition_report=True,
     ):
         connection = MagicMock()
         connection.__enter__.return_value = connection
@@ -77,7 +78,8 @@ class GsrLoggerTests(unittest.TestCase):
             pc, millis = stable_at
             warmup_lines = [data(f"{millis - 125 * i},640\n".encode()) for i in (3, 2, 1)]
             warmup_times = [pc - 0.125 * i for i in (3, 2, 1)]
-        connection.read_until.side_effect = [*startup_lines, *warmup_lines, *chunks]
+        metadata_lines = [META] if acquisition_report else []
+        connection.read_until.side_effect = [*startup_lines, *metadata_lines, *warmup_lines, *chunks]
         if stop_error is not None:
             connection.write.side_effect = [len(START), stop_error]
         serial = SimpleNamespace(Serial=MagicMock(return_value=connection), SerialException=SerialError)
@@ -92,11 +94,12 @@ class GsrLoggerTests(unittest.TestCase):
             patch("gsr_logger.DATA_DIR", data_dir),
             patch(
                 "gsr_logger.time.perf_counter",
-                side_effect=[0.0] * len(startup_lines) + warmup_times + list(pc_times),
+                side_effect=[0.0] * (len(startup_lines) + len(metadata_lines)) + warmup_times + list(pc_times),
             ),
             patch("gsr_logger.uuid4", return_value=SimpleNamespace(hex=SESSION_HEX)),
             patch("gsr_logger.time.sleep") as sleep,
             patch("gsr_logger.write_clock_metadata") as write_metadata,
+            patch("gsr_logger.write_acquisition") as write_acquisition,
             patch.object(Path, "mkdir") as mkdir,
             patch.object(Path, "open", return_value=output, autospec=True) as open_csv,
             redirect_stdout(io.StringIO()) as stdout,
@@ -124,6 +127,10 @@ class GsrLoggerTests(unittest.TestCase):
         self.assertEqual(path.parent, data_dir)
         self.assertRegex(path.name, r"^gsr_\d{8}_\d{6}_\d{6}\.csv$")
         write_metadata.assert_called_once_with(path)
+        write_acquisition.assert_called_once()
+        self.assertEqual(write_acquisition.call_args.args[0], path)
+        self.assertEqual(write_acquisition.call_args.args[1]["status"],
+                         "firmware_reported" if acquisition_report else "unverified")
         self.assertTrue(output.closed)
         self.assertTrue(raw.closed)
         connection.__exit__.assert_called_once()
@@ -149,6 +156,14 @@ class GsrLoggerTests(unittest.TestCase):
             ["10.125", "54911", "648"],
             ["10.5", "55036", "647"],
         ])
+
+    def test_legacy_firmware_is_logged_with_unverified_acquisition_metadata(self):
+        status, rows, _, stderr = self.run_mock_logger(
+            [], [data(b"54787,648\n"), KeyboardInterrupt()], acquisition_report=False,
+        )
+        self.assertEqual(status, 0)
+        self.assertEqual(rows, [["10.0", "54787", "648"]])
+        self.assertIn("ADC acquisition settings are unverified", stderr)
 
     def test_timing_warnings_leave_anomalous_samples_unchanged(self):
         status, rows, _, stderr = self.run_mock_logger([], [

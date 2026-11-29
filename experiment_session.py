@@ -34,6 +34,7 @@ COMPARISONS = ("difference_from_mean", "z_score", "robust_z_score")
 class Stage(Enum):
     IDLE = auto()
     STARTING = auto()
+    STABILIZING = auto()
     RECORDING = auto()
     STOPPING = auto()
     AWAITING_XBOX = auto()
@@ -42,7 +43,8 @@ class Stage(Enum):
 
 TRANSITIONS = {
     Stage.IDLE: {Stage.STARTING},
-    Stage.STARTING: {Stage.RECORDING, Stage.STOPPING, Stage.IDLE},
+    Stage.STARTING: {Stage.STABILIZING, Stage.RECORDING, Stage.STOPPING, Stage.IDLE},
+    Stage.STABILIZING: {Stage.RECORDING, Stage.STOPPING, Stage.IDLE},
     Stage.RECORDING: {Stage.STOPPING, Stage.IDLE},
     Stage.STOPPING: {Stage.AWAITING_XBOX, Stage.IDLE},
     Stage.AWAITING_XBOX: {Stage.ANALYZING, Stage.IDLE},
@@ -110,6 +112,12 @@ class Baseline:
     step_seconds: int = STEP_SECONDS
     task: str = "standardized familiar teleoperation"
     schema_version: int = 1
+    gsr_raw_summary: dict | None = None
+    gsr_quality: dict | None = None
+    requested_duration_seconds: float | None = None
+    stabilization: dict | None = None
+    gsr_quality_warnings: list | None = None
+    gsr_shape_diagnostics: dict | None = None
 
 
 def summarize(values: Sequence[float]) -> Summary:
@@ -131,7 +139,36 @@ def create_baseline(session: Session, windows: Sequence[FusedWindow]) -> Baselin
     for metric in METRICS:
         values = [getattr(window, metric) for window in windows]
         summaries[metric] = summarize([value for value in values if value is not None and math.isfinite(value)])
-    return Baseline(session.participant, session.directory.name, len(windows), summaries)
+    raw_summary = quality_data = None
+    recordings = list(session.directory.glob("gsr_*.csv"))
+    if len(recordings) == 1:
+        from gsr_diagnostics import read_diagnostic_recording, inspect_signal
+        recording = read_diagnostic_recording(recordings[0])
+        quality, _ = inspect_signal(recording)
+        raw_summary = asdict(summarize([sample.raw for sample in recording.samples]))
+        quality_data = asdict(quality)
+    duration_path = session.directory / "baseline_settings.json"
+    settings = json.loads(duration_path.read_text()) if duration_path.exists() else {}
+    duration = settings.get("duration_seconds")
+    stabilization = settings.get("stabilization")
+    quality_warnings = []
+    shape_diagnostics = None
+    if quality_data is not None:
+        from gsr_stabilization import assess, StabilitySettings
+        screen = StabilitySettings(**stabilization["settings"]) if stabilization else StabilitySettings()
+        result = assess(recording.samples, screen, recording.samples[-1].pc_seconds)
+        quality_warnings = result["warnings"]
+        from gsr_baseline_quality import DiagnosticSettings, describe_baseline
+        configuration = Path(__file__).resolve().parent / "config" / "gsr_baseline_diagnostics.json"
+        shape_settings = DiagnosticSettings(**json.loads(configuration.read_text(encoding="utf-8-sig"))) if configuration.exists() else DiagnosticSettings()
+        shape_diagnostics = describe_baseline(recording, shape_settings)
+        quality_warnings = list(dict.fromkeys([*quality_warnings, *shape_diagnostics["warnings"]]))
+        if stabilization and stabilization.get("state") != "stable":
+            quality_warnings.append("Researcher began baseline without a stable stabilization screen.")
+    return Baseline(session.participant, session.directory.name, len(windows), summaries,
+                    gsr_raw_summary=raw_summary, gsr_quality=quality_data,
+                    requested_duration_seconds=duration, stabilization=stabilization,
+                    gsr_quality_warnings=quality_warnings, gsr_shape_diagnostics=shape_diagnostics)
 
 
 def deviations(value: float | None, baseline: Summary) -> tuple[float | None, float | None, float | None]:
@@ -145,12 +182,28 @@ def deviations(value: float | None, baseline: Summary) -> tuple[float | None, fl
     return difference, z_score, robust_score
 
 
-def compare_windows(windows: Sequence[FusedWindow], baseline: Baseline):
+def gsr_comparison_summary(baseline: Baseline) -> Summary:
+    """Raw-sample reference for current reports; legacy window stats stay stored."""
+    if baseline.gsr_raw_summary is None:
+        return baseline.metrics["mean_gsr_raw"]  # Legacy in-memory callers only.
+    summary = Summary(**baseline.gsr_raw_summary)
+    validate_summary(summary)
+    if summary == Summary(0, None, None, None, None, None):
+        return summary  # Explicit unavailable reference; display/report blanks safely.
+    if (summary.count < 2 or summary.mean is None or not math.isfinite(summary.mean)
+            or not 0 <= summary.mean <= 1023 or summary.stddev is None
+            or not math.isfinite(summary.stddev) or summary.stddev < 0):
+        raise ValueError("Invalid raw GSR baseline summary.")
+    return summary
+
+
+def compare_windows(windows: Sequence[FusedWindow], baseline: Baseline, gsr_summary=None):
     for window in windows:
         scores = (
             score
             for metric in METRICS
-            for score in deviations(getattr(window, metric), baseline.metrics[metric])
+            for score in deviations(getattr(window, metric),
+                (gsr_summary or gsr_comparison_summary(baseline)) if metric == "mean_gsr_raw" else baseline.metrics[metric])
         )
         yield (*window, baseline.session, *scores)
 
@@ -164,28 +217,56 @@ def latest_baseline(participant: str) -> tuple[Path, Baseline] | None:
     return path, load_baseline(path, folder.name)
 
 
+def validate_summary(summary, maximum_count=None):
+    if type(summary.count) is not int or summary.count<0 or (maximum_count is not None and summary.count>maximum_count):
+        raise ValueError("invalid baseline sample count")
+    values=(summary.mean,summary.median,summary.stddev,summary.mad,summary.iqr)
+    if not summary.count:
+        if any(value is not None for value in values):
+            raise ValueError("invalid empty baseline feature")
+        return
+    if any(type(value) not in (int,float) or not math.isfinite(value) for value in values[:4]):
+        raise ValueError("invalid baseline feature summary")
+    if summary.iqr is not None and (type(summary.iqr) not in (int,float) or not math.isfinite(summary.iqr)):
+        raise ValueError("invalid baseline IQR")
+    if summary.stddev<0 or summary.mad<0 or (summary.iqr is not None and summary.iqr<0):
+        raise ValueError("invalid baseline scale")
+
+
 def load_baseline(path: Path, participant: str | None = None) -> Baseline:
     try:
         with path.open(encoding="utf-8") as stream:
             data = json.load(stream)
         data["metrics"] = {key: Summary(**data["metrics"][key]) for key in METRICS}
         baseline = Baseline(**data)
-        if (
-            (participant is not None and (baseline.participant_id != participant or baseline.session != path.parent.name))
-            or baseline.schema_version != 1 or baseline.window_count < MIN_BASELINE_WINDOWS
-            or (baseline.window_seconds, baseline.step_seconds) != (WINDOW_SECONDS, STEP_SECONDS)
-        ):
+        if (type(baseline.schema_version) is not int or baseline.schema_version != 1
+            or type(baseline.window_count) is not int or baseline.window_count < MIN_BASELINE_WINDOWS
+            or (baseline.window_seconds, baseline.step_seconds) != (WINDOW_SECONDS, STEP_SECONDS)):
+            raise ValueError("invalid baseline metadata")
+        participant_directory(baseline.participant_id)
+        if (not isinstance(baseline.session,str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*",baseline.session)):
+            raise ValueError("invalid baseline session identifier")
+        if participant is not None and (baseline.participant_id != participant or baseline.session != path.parent.name):
             raise ValueError("profile metadata does not match this participant or analysis")
+        for folder in path.resolve().parents:
+            if folder.name.startswith(("task_", "baseline_")) and folder.parent.parent.name == "participants":
+                if folder.parent.name != baseline.participant_id:
+                    raise ValueError("profile participant does not match its session directory")
+                if path.name == BASELINE_FILENAME and folder.name.startswith("baseline_") and folder.name != baseline.session:
+                    raise ValueError("profile baseline session does not match its directory")
+                break
         for summary in baseline.metrics.values():
-            if not isinstance(summary.count, int) or not 0 <= summary.count <= baseline.window_count:
-                raise ValueError("invalid baseline sample count")
-            if summary.count:
-                if not all(math.isfinite(value) for value in (summary.mean, summary.median, summary.stddev, summary.mad)):
-                    raise ValueError("invalid baseline feature summary")
-                if summary.stddev < 0 or summary.mad < 0:
-                    raise ValueError("invalid baseline scale")
-            elif any(value is not None for value in (summary.mean, summary.median, summary.stddev, summary.mad, summary.iqr)):
-                raise ValueError("invalid empty baseline feature")
+            validate_summary(summary, baseline.window_count)
+        if baseline.gsr_raw_summary is not None:
+            raw=Summary(**baseline.gsr_raw_summary)
+            validate_summary(raw)
+            if raw.count == 1:
+                raise ValueError("raw GSR baseline needs at least two samples")
+            if raw.count and any(not 0 <= value <= 1023 for value in (raw.mean,raw.median)):
+                raise ValueError("invalid raw baseline ADC summary")
+        duration=baseline.requested_duration_seconds
+        if duration is not None and (type(duration) not in (int,float) or not math.isfinite(duration) or duration<=0):
+            raise ValueError("invalid baseline requested duration")
     except (OSError, ValueError, TypeError, KeyError) as error:
         raise ValueError(f"Cannot load baseline {path}: {error}") from error
     return baseline
@@ -231,6 +312,13 @@ def analyze_session(
     if len(gsr_files) != 1:
         raise ValueError("Expected one GSR recording in the session directory.")
     gsr = gsr_files[0]
+    if session.kind == "task" and (baseline is None or baseline.participant_id != session.participant):
+        raise ValueError("A baseline for this participant is required.")
+    from session_validation import validate_association
+    for warning in validate_association(session.participant, [gsr,xbox_source],
+                                        baseline=baseline if session.kind == "task" else None,
+                                        expected_session=session.directory.name):
+        warn(warning)
     verify_shared_clock(xbox_source, gsr)
     xbox = archive_xbox(xbox_source, session)
     verify_shared_clock(xbox, gsr)
@@ -238,12 +326,30 @@ def analyze_session(
     write_csv(session.directory / "fused_features.csv", FusedWindow._fields, windows)
     if session.kind == "baseline":
         result = session.directory / BASELINE_FILENAME
-        write_baseline(result, create_baseline(session, windows))
+        profile = create_baseline(session, windows)
+        write_baseline(result, profile)
+        diagnostic = session.directory / "baseline_gsr_quality.json"
+        temporary = diagnostic.with_suffix(".json.tmp")
+        temporary.write_text(json.dumps({"gsr_quality": profile.gsr_quality,
+            "warnings": profile.gsr_quality_warnings, "stabilization": profile.stabilization,
+            "shape_diagnostics": profile.gsr_shape_diagnostics},
+            indent=2, allow_nan=False), encoding="utf-8")
+        temporary.replace(diagnostic)
+        for warning in profile.gsr_quality_warnings or []:
+            warn("GSR baseline quality: " + warning)
     else:
         if baseline is None or baseline.participant_id != session.participant:
             raise ValueError("A baseline for this participant is required.")
         result = session.directory / "task_comparison.csv"
         columns = [f"{metric}_{comparison}" for metric in METRICS for comparison in COMPARISONS]
         write_baseline(session.directory / "baseline_used.json", baseline)
-        write_csv(result, (*FusedWindow._fields, "baseline_session", *columns), compare_windows(windows, baseline))
+        # Reconstruct old raw references if needed, just as live/replay do.
+        from replay_session import gsr_reference
+        from types import SimpleNamespace
+        reference = gsr_reference(session.directory / "baseline_used.json", baseline,
+                                  SimpleNamespace(mode="baseline_comparison"))
+        rows = ((*row, reference.mean, "whole_baseline_raw_samples")
+                for row in compare_windows(windows, baseline, reference))
+        write_csv(result, (*FusedWindow._fields, "baseline_session", *columns,
+                          "gsr_baseline_reference_adc", "gsr_baseline_reference_method"), rows)
     return result

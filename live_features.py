@@ -111,7 +111,11 @@ class CsvTail:
         self.stream = RollingStream(is_gsr)
         self.error = None
 
-    def update(self):
+    @property
+    def rolling(self):
+        return self.stream
+
+    def update(self, on_window=None):
         if self.error:
             return self.error, None
         try:
@@ -132,17 +136,24 @@ class CsvTail:
                         gsr_features.read_samples(data, self.path) if self.stream.is_gsr
                         else features.read_samples(data)
                     )
-                    self.stream.append(samples)
+                    for sample in samples:
+                        self.stream.append([sample])
+                        if on_window is not None:
+                            while self.stream.timestamps[-1] >= self.stream.next_end:
+                                result = self.stream.update(self.stream.timestamps[-1], latest_window=False)
+                                on_window(result)
                 self.offset += complete
             elif len(chunk) == 256 * 1024:
                 raise ValueError("Recording contains an oversized CSV row.")
             return self.stream.update(time.perf_counter())
-        except (OSError, ValueError, csv.Error) as error:
+        except OSError as error:
+            return f"Temporarily unable to read recording: {error}", None
+        except (ValueError, csv.Error) as error:
             self.error = f"Invalid live recording: {error}"
             return self.error, None
 
 
-def format_comparison(status, values, baseline: Baseline) -> str:
+def format_comparison(status, values, baseline: Baseline, *, gsr_reference=None) -> str:
     if values is None:
         return status
 
@@ -151,26 +162,33 @@ def format_comparison(status, values, baseline: Baseline) -> str:
 
     lines = [status, f"{'Feature':<27} {'Current':>9} {'Base mean':>9} {'Change':>9} {'z':>9} {'Robust z':>9}"]
     for metric, value in values.items():
-        summary = baseline.metrics[metric]
+        from experiment_session import gsr_comparison_summary
+        summary = (gsr_reference or gsr_comparison_summary(baseline)) if metric == GSR_METRIC else baseline.metrics[metric]
         difference, normalized, robust = deviations(value, summary)
         fields = (value, summary.mean, difference, normalized, robust)
         lines.append(f"{metric:<27} " + " ".join(f"{number(item):>9}" for item in fields))
     return "\n".join(lines)
 
 
-def monitor_task(directory: Path, baseline: Baseline, stop, publish) -> None:
+def monitor_task(directory: Path, baseline: Baseline, stop, publish, *, on_window=None, xbox_sources=None) -> None:
     tails = {}
     verified = None
     previous = None
+    association_warnings = []
     while not stop.is_set():
         results = {}
         gsr_paths = sorted(directory.glob("gsr_*.csv"))
+        selected = xbox_sources.get() if xbox_sources is not None else None
         for name, paths in (
             ("gsr", gsr_paths),
-            ("xbox", sorted((directory / "xbox_live").glob("controller_inputs_*.csv"))),
+            ("xbox", [selected] if selected else sorted((directory / "xbox_live").glob("controller_inputs_*.csv"))),
         ):
             if len(paths) != 1:
-                results[name] = "Waiting for recording." if not paths else "Multiple recordings found in this task."
+                results[name] = (
+                    "Waiting for recording. Run the copied task command or attach an active Xbox CSV."
+                    if not paths and name == "xbox" else "Waiting for recording." if not paths
+                    else "Multiple recordings found in this task."
+                )
                 continue
             path = paths[0]
             if name == "xbox":
@@ -181,13 +199,21 @@ def monitor_task(directory: Path, baseline: Baseline, stop, publish) -> None:
                 if pair != verified:
                     try:
                         verify_shared_clock(*pair)
+                        if baseline is not None:
+                            from session_validation import validate_association
+                            association_warnings=validate_association(baseline.participant_id,pair,
+                                baseline=baseline,expected_session=directory.name)
                     except (OSError, ValueError) as error:
-                        results[name] = f"Clock verification pending or failed: {error}"
+                        results[name] = f"Clock/association verification pending or failed: {error}"
                         continue
                     verified = pair
             if name not in tails or tails[name].path != path:
                 tails[name] = CsvTail(path, name == "gsr")
-            results[name] = format_comparison(*tails[name].update(), baseline)
+            callback = (lambda result, n=name: on_window(n, tails[n], result)) if on_window else None
+            result = tails[name].update(callback) if callback else tails[name].update()
+            results[name] = format_comparison(*result, baseline)
+            if name == "xbox" and association_warnings:
+                results[name] += "\n" + "\n".join(association_warnings)
         if results != previous:
             publish(results)
             previous = results

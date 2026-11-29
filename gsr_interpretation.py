@@ -10,6 +10,7 @@ from experiment_session import Summary, deviations
 from fuse_features import STEP_SECONDS, WINDOW_SECONDS
 from gsr_diagnostics import Quality, Recording, inspect_signal
 from gsr_logger import MAX_ELAPSED_DISAGREEMENT_SECONDS
+from heuristic_state import PersistentState
 
 
 class State(str, Enum):
@@ -28,19 +29,28 @@ class Rules:
     max_baseline_abs_drift_raw_per_s: float | None = None
     min_coverage_percent: float | None = None
     consecutive_windows: int = 1
+    mode: str = "conservative"
+    adc_tolerance: float = 5.0
 
     def __post_init__(self):
+        if self.mode not in ("conservative", "experimental_heuristic", "baseline_comparison"):
+            raise ValueError("Unknown GSR rule mode.")
+        if type(self.adc_tolerance) not in (int, float) or not math.isfinite(self.adc_tolerance) or self.adc_tolerance < 0:
+            raise ValueError("adc_tolerance must be finite and nonnegative.")
         if self.direction not in ("unknown", "higher_counts", "lower_counts"):
             raise ValueError("direction must be unknown, higher_counts, or lower_counts.")
         if not isinstance(self.direction_evidence, str):
             raise ValueError("direction_evidence must be text.")
         if type(self.consecutive_windows) is not int or self.consecutive_windows < 1:
             raise ValueError("consecutive_windows must be a positive integer.")
-        for name in ("baseline_band_abs_z", "candidate_abs_z", "max_baseline_abs_drift_raw_per_s", "min_coverage_percent"):
+        for name in ("adc_tolerance", "baseline_band_abs_z", "candidate_abs_z", "max_baseline_abs_drift_raw_per_s", "min_coverage_percent"):
             value = getattr(self, name)
             if value is not None and (type(value) not in (int, float) or not math.isfinite(value) or value < 0):
                 raise ValueError(f"{name} must be a finite nonnegative number.")
-        if self.candidate_abs_z is not None and self.candidate_abs_z <= (self.baseline_band_abs_z or 0):
+        if self.candidate_abs_z is not None and (
+            self.candidate_abs_z < (self.baseline_band_abs_z or 0)
+            or (self.candidate_abs_z == (self.baseline_band_abs_z or 0) and self.mode == "conservative")
+        ):
             raise ValueError("candidate_abs_z must exceed the baseline band.")
         if self.min_coverage_percent is not None and not 0 < self.min_coverage_percent <= 100:
             raise ValueError("min_coverage_percent must be greater than 0 and at most 100.")
@@ -68,15 +78,25 @@ def quality_flags(quality: Quality) -> list[str]:
 
 
 class Interpreter:
-    def __init__(self, baseline: Summary, baseline_quality: Quality | None, rules: Rules):
-        self.baseline = baseline
+    def __init__(self, baseline: Summary, baseline_quality: Quality | None, rules: Rules, *, baseline_shape=None):
+        self.baseline = baseline or Summary(0, None, None, None, None, None)
         self.baseline_quality = baseline_quality
+        self.baseline_shape = baseline_shape
         self.rules = rules
         self.previous_end = None
         self.previous_candidate = None
         self.streak = 0
+        self.transition = PersistentState()
+
+    def reset_persistence(self):
+        self.transition.reset()
+        self.previous_end = self.previous_candidate = None
+        self.streak = 0
 
     def evaluate(self, start, end, current, samples, timing_status):
+        if self.rules.mode == "baseline_comparison":
+            from baseline_detection import gsr_window
+            return gsr_window(self, start, end, current, samples, timing_status)
         rules = self.rules
         difference, z_score, robust_z = deviations(current, self.baseline)
         if z_score is not None and not math.isfinite(z_score):
@@ -116,7 +136,7 @@ class Interpreter:
                 baseline.covered_percent is None or baseline.covered_percent < rules.min_coverage_percent
             ):
                 reasons.append("Baseline coverage is below the configured minimum.")
-        if rules.direction == "unknown" or not rules.direction_evidence.strip():
+        if rules.direction == "unknown" or (rules.mode == "conservative" and not rules.direction_evidence.strip()):
             reasons.append("Verified sensor-response direction and calibration evidence are missing.")
         if rules.min_coverage_percent is None:
             reasons.append("No minimum window coverage is configured.")
@@ -147,8 +167,24 @@ class Interpreter:
                 state = candidate
             else:
                 reasons.append(f"Sustained deviation pending ({self.streak}/{rules.consecutive_windows} windows).")
+        persistence = None
+        if rules.mode == "experimental_heuristic":
+            # Keep quality failures distinct from valid pending transitions.
+            reasons = [reason for reason in reasons if not reason.startswith("Sustained deviation pending")]
+            proposed = "uncertain"
+            if not reasons:
+                if abs(z_score) >= rules.candidate_abs_z:
+                    higher = (z_score > 0) == (rules.direction == "higher_counts")
+                    proposed = State.HIGHER.value if higher else State.LOWER.value
+                elif abs(z_score) < rules.baseline_band_abs_z:
+                    proposed = State.BASELINE.value
+            output, persistence = self.transition.update(proposed, end, rules.consecutive_windows, not reasons)
+            state = State(output)
+            if persistence["consecutive_windows"] < rules.consecutive_windows and proposed != "uncertain":
+                reasons.append(f"Pending {proposed}: {persistence['consecutive_windows']}/{rules.consecutive_windows} windows.")
         return {
             "type": "experimental_gsr_window",
+            "confirmed_evidence": False, "adaptation_eligible": False, "temporal_confirmation_only": True,
             "start_pc_s": start, "end_pc_s": end, "state": state.value,
             "raw_mean_adc": current, "baseline_mean_adc": self.baseline.mean,
             "difference_adc": difference, "z_score": z_score, "robust_z_score": robust_z,
@@ -158,4 +194,6 @@ class Interpreter:
             "baseline_quality": asdict(baseline) if baseline else None,
             "rules": asdict(rules), "consecutive_candidate_windows": self.streak,
             "reasons": reasons,
+            "persistence": persistence,
+            "experimental_notice": "Experimental heuristic — arousal interpretation not validated" if rules.mode == "experimental_heuristic" else None,
         }

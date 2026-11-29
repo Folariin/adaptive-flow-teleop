@@ -6,7 +6,8 @@ from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from experiment_session import deviations
+from experiment_session import Summary, deviations
+from heuristic_state import PersistentState
 from fuse_features import MAX_XBOX_GAP_SECONDS, STEP_SECONDS, WINDOW_SECONDS
 from live_features import JOYSTICK_METRICS
 
@@ -30,13 +31,26 @@ class Rules:
     mapping_evidence: str = ""
     mapping_context: dict = field(default_factory=dict)
     conflict_policy: str = "require_full_pattern"
+    mode: str = "conservative"
+    heuristic_min_votes: int = 2
+    tolerance_sd_multiplier: float = 2.0
+    minimum_tolerances: dict = field(default_factory=lambda: {
+        "movement_variability": 0.05, "reversals_per_active_minute": 5.0,
+        "input_roughness_per_s": 0.05, "idle_percent": 5.0})
 
     def __post_init__(self):
+        if self.mode not in ("conservative", "experimental_heuristic", "baseline_comparison"):
+            raise ValueError("Unknown joystick rule mode.")
+        if type(self.heuristic_min_votes) is not int or self.heuristic_min_votes not in (2, 3):
+            raise ValueError("heuristic_min_votes must be 2 or 3.")
         for name in ("baseline_band_abs_z", "change_abs_z", "min_coverage_percent"):
             value = getattr(self, name)
             if value is not None and (type(value) not in (int, float) or not math.isfinite(value) or value < 0):
                 raise ValueError(f"{name} must be a finite nonnegative number.")
-        if self.change_abs_z is not None and self.change_abs_z <= (self.baseline_band_abs_z or 0):
+        if self.change_abs_z is not None and (
+            self.change_abs_z < (self.baseline_band_abs_z or 0)
+            or (self.change_abs_z == (self.baseline_band_abs_z or 0) and self.mode == "conservative")
+        ):
             raise ValueError("change_abs_z must exceed the baseline band.")
         if self.min_coverage_percent is not None and not 0 < self.min_coverage_percent <= 100:
             raise ValueError("min_coverage_percent must be greater than 0 and at most 100.")
@@ -55,6 +69,13 @@ class Rules:
             raise ValueError("Unknown conflict_policy.")
         if not isinstance(self.mapping_evidence, str):
             raise ValueError("mapping_evidence must be text.")
+        if not math.isfinite(self.tolerance_sd_multiplier) or self.tolerance_sd_multiplier < 0:
+            raise ValueError("Invalid tolerance SD multiplier.")
+        if not isinstance(self.minimum_tolerances, dict) or any(
+            key not in JOYSTICK_METRICS or type(value) not in (int, float) or not math.isfinite(value) or value <= 0
+            for key, value in self.minimum_tolerances.items()
+        ):
+            raise ValueError("Minimum tolerances must be positive finite feature values.")
         validate_context(self.mapping_context)
 
 
@@ -88,8 +109,19 @@ class Interpreter:
         self.runs = {}
         self.active_pattern = None
         self.pattern_streak = 0
+        self.transition = PersistentState()
+        self.transition_context = None
+
+    def reset_persistence(self):
+        self.transition.reset()
+        self.previous_end = self.previous_context = self.transition_context = None
+        self.runs.clear()
+        self.active_pattern, self.pattern_streak = None, 0
 
     def evaluate(self, start, end, values, samples, timing_status, context=None):
+        if self.rules.mode == "baseline_comparison":
+            from baseline_detection import joystick_window
+            return joystick_window(self, start, end, values, samples, timing_status, context)
         rules = self.rules
         context = dict(context or {})
         validate_context(context)
@@ -121,7 +153,7 @@ class Interpreter:
         measurements = {}
         for metric in JOYSTICK_METRICS:
             value = (values or {}).get(metric)
-            baseline = self.baseline[metric]
+            baseline = self.baseline.get(metric, Summary(0, None, None, None, None, None))
             valid = value is not None and math.isfinite(value) and value >= 0
             difference, z, robust_z = deviations(value if valid else None, baseline)
             z = z if z is not None and math.isfinite(z) else None
@@ -133,7 +165,9 @@ class Interpreter:
             if not valid or z is None:
                 reasons.append("Feature or baseline variability unavailable.")
             if not reasons:
-                if abs(z) <= rules.baseline_band_abs_z:
+                if abs(z) >= rules.change_abs_z and rules.mode == "experimental_heuristic":
+                    direction = "increased" if z > 0 else "decreased"
+                elif abs(z) <= rules.baseline_band_abs_z:
                     direction = "baseline_like"
                 elif abs(z) >= rules.change_abs_z:
                     direction = "increased" if z > 0 else "decreased"
@@ -189,10 +223,38 @@ class Interpreter:
                 reasons.append(f"Pattern persistence pending ({self.pattern_streak}/{rules.consecutive_windows}).")
         elif not reasons and votes and all(vote == "baseline_like" for vote in votes.values()):
             state = "baseline_like"
+        persistence = None
+        if rules.mode == "experimental_heuristic":
+            reasons = list(quality)
+            if context != self.transition_context:
+                self.transition.reset()
+            self.transition_context = dict(context)
+            selected = ("movement_variability", "reversals_per_active_minute", "input_roughness_per_s")
+            scores = [measurements[metric]["z_score"] for metric in selected]
+            if not boundaries_set or any(score is None for score in scores):
+                reasons.append("Voting features or baseline standard deviations are unavailable.")
+            proposed = "uncertain"
+            if not reasons:
+                positive = sum(score >= rules.change_abs_z for score in scores)
+                negative = sum(score <= -rules.change_abs_z for score in scores)
+                if positive >= rules.heuristic_min_votes:
+                    proposed = "higher_arousal_candidate"
+                elif negative >= rules.heuristic_min_votes:
+                    proposed = "lower_arousal_candidate"
+                elif all(abs(score) < rules.baseline_band_abs_z for score in scores):
+                    proposed = "baseline_like"
+                else:
+                    reasons.append("No qualifying two-of-three vote or baseline-like condition.")
+            state, persistence = self.transition.update(proposed, end, rules.consecutive_windows, not reasons)
+            if proposed != "uncertain" and persistence["consecutive_windows"] < rules.consecutive_windows:
+                reasons.append(f"Pending {proposed}: {persistence['consecutive_windows']}/{rules.consecutive_windows} windows.")
         return {
+            "confirmed_evidence": False, "adaptation_eligible": False, "temporal_confirmation_only": True,
             "type": "experimental_joystick_window", "start_pc_s": start, "end_pc_s": end,
             "state": state, "task_context": context, "timing_status": timing_status,
             "coverage_percent": coverage, "sample_count": len(samples), "quality_flags": quality,
             "features": measurements, "family_votes": votes, "pattern_streak": self.pattern_streak,
             "rules": asdict(rules), "reasons": reasons,
+            "persistence": persistence,
+            "experimental_notice": "Experimental heuristic — arousal interpretation not validated" if rules.mode == "experimental_heuristic" else None,
         }

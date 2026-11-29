@@ -1,0 +1,22 @@
+{
+  "mode": "baseline_comparison",
+  "baseline_band_abs_z": 2.0,
+  "change_abs_z": 2.0,
+  "consecutive_windows": 3,
+  "heuristic_min_votes": 2,
+  "min_coverage_percent": 98,
+  "higher_pattern": {
+    "movement_variability": "increased",
+    "reversals": "increased",
+    "input_roughness": "increased"
+  },
+  "mapping_evidence": "Hypothetical two-of-three prototype mapping, without physiological validation.",
+  "conflict_policy": "majority_direction",
+  "tolerance_sd_multiplier": 2.0,
+  "minimum_tolerances": {
+    "movement_variability": 0.05,
+    "reversals_per_active_minute": 5.0,
+    "input_roughness_per_s": 0.05,
+    "idle_percent": 5.0
+  }
+}

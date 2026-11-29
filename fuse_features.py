@@ -55,6 +55,8 @@ def coverage_slice(
 
 
 def gsr_bad_gaps(samples: Sequence[gsr_features.Sample]) -> list[int]:
+    if not samples:
+        return []
     first = samples[0]
     bad_gaps = []
     for index, (previous, current) in enumerate(zip(samples, samples[1:]), start=1):
@@ -83,6 +85,8 @@ def fuse_recordings(
     if warn is None:
         def warn(message: str) -> None:
             print(message, file=sys.stderr)
+    if not gsr_samples:
+        raise ValueError("The GSR recording contains no samples.")
     xbox_times = features.recording_timestamps(xbox_samples)
     gsr_times = [sample.pc_seconds for sample in gsr_samples]
     origin = max(xbox_times[0], gsr_times[0])

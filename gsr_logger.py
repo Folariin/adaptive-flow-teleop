@@ -12,6 +12,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from recording_clock import write_clock_metadata
+from gsr_acquisition import parse_acquisition, unknown_acquisition, write_acquisition
 
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
@@ -121,7 +122,7 @@ def start_session(connection, lines, session: bytes) -> None:
     raise TimeoutError("No fresh START acknowledgment. Check that gsr_sensor.ino is uploaded and the baud rate matches.")
 
 
-def session_samples(lines, session: bytes):
+def session_samples(lines, session: bytes, acquisition: dict | None = None):
     """Yield valid samples for this session, or None for other reads."""
     prefix = b"DATA," + session + b","
     warned_invalid = False
@@ -130,6 +131,11 @@ def session_samples(lines, session: bytes):
             yield None
             continue
         received_at, line = message
+        if acquisition is not None:
+            metadata = parse_acquisition(line, session)
+            if metadata is not None:
+                acquisition.update(metadata)
+                continue
         if not line.startswith(prefix):
             yield None
             continue
@@ -169,10 +175,12 @@ def wait_for_stable_sampling(samples):
     raise TimeoutError(f"GSR sampling did not stabilize. Discarded {discarded} startup samples.")
 
 
-def log_samples(samples, output, first_sample: tuple[float, int, int]) -> None:
+def log_samples(samples, output, first_sample: tuple[float, int, int], *, rotate_requested=None, on_sample=None):
     writer = csv.writer(output)
     writer.writerow(COLUMNS)
     writer.writerow(first_sample)
+    if on_sample is not None:
+        on_sample(first_sample)
     timing = TimingChecks(first_sample[0], first_sample[1])
     last_flush = first_sample[0]
     deadline = time.monotonic() + SAMPLE_TIMEOUT_SECONDS
@@ -181,7 +189,11 @@ def log_samples(samples, output, first_sample: tuple[float, int, int]) -> None:
         if sample is None:
             continue
         deadline = time.monotonic() + SAMPLE_TIMEOUT_SECONDS
+        if rotate_requested is not None and rotate_requested.is_set():
+            return sample  # First baseline sample: keep both original timestamps.
         writer.writerow(sample)
+        if on_sample is not None:
+            on_sample(sample)
         if sample[0] - last_flush >= 0.5:
             output.flush()
             last_flush = sample[0]
@@ -199,13 +211,34 @@ def watch_stdin(stop_requested: threading.Event) -> None:
         stop_requested.set()
 
 
+def watch_baseline_stdin(stop_requested, begin_baseline):
+    """Optional desktop handover; EOF keeps the established STOP behavior."""
+    try:
+        for line in sys.stdin:
+            if line.strip() == "BEGIN_BASELINE":
+                begin_baseline.set()
+    except OSError:
+        pass
+    finally:
+        stop_requested.set()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", default="COM6", help="Arduino serial port (default: COM6)")
     parser.add_argument("--baud", type=int, default=9600, help="serial baud rate (default: 9600)")
     parser.add_argument("--output-dir", type=Path, help="directory for the CSV and clock sidecar (default: data/)")
     parser.add_argument("--stop-on-stdin", action="store_true", help="stop when the parent closes stdin")
+    parser.add_argument("--baseline-output-dir", type=Path, help="optional baseline rollover directory; requires --stop-on-stdin")
+    parser.add_argument("--participant-id", help="optional phase-metadata participant ID")
+    parser.add_argument("--experiment-session", help="optional phase-metadata session ID")
+    parser.add_argument("--phase", choices=("baseline","task","rest","unspecified"), default="unspecified")
+    parser.add_argument("--baseline-dir", type=Path, help="task gap source; no recording continuity is implied")
     args = parser.parse_args(argv)
+    if bool(args.participant_id) != bool(args.experiment_session):
+        parser.error("--participant-id and --experiment-session must be supplied together")
+    if args.baseline_output_dir is not None and not args.stop_on_stdin:
+        parser.error("--baseline-output-dir requires --stop-on-stdin")
     if args.baud <= 0:
         parser.error("--baud must be positive")
 
@@ -216,10 +249,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
     stop_requested = None
+    begin_baseline = threading.Event()
     if args.stop_on_stdin:
         stop_requested = threading.Event()
-        threading.Thread(target=watch_stdin, args=(stop_requested,), daemon=True).start()
+        if args.baseline_output_dir is not None:
+            threading.Thread(target=watch_baseline_stdin, args=(stop_requested, begin_baseline), daemon=True).start()
+        else:
+            threading.Thread(target=watch_stdin, args=(stop_requested,), daemon=True).start()
     output_dir = args.output_dir if args.output_dir is not None else DATA_DIR
+    pending_phase_metadata = []
 
     try:
         with serial.Serial(port=args.port, baudrate=args.baud, timeout=0.25, write_timeout=1.0) as connection:
@@ -234,21 +272,55 @@ def main(argv: Sequence[str] | None = None) -> int:
             try:
                 start_session(connection, lines, session)
                 print("Waiting for stable GSR sample arrival.")
-                samples = session_samples(lines, session)
+                acquisition = unknown_acquisition()
+                samples = session_samples(lines, session, acquisition)
                 first_sample, discarded = wait_for_stable_sampling(samples)
                 print(f"Discarded {discarded} startup samples before recording.")
-                output_dir.mkdir(exist_ok=True)
-                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-                path = output_dir / f"gsr_{timestamp}.csv"
-                with path.open("x", newline="", encoding="utf-8") as output:
-                    print(f"Logging GSR to {path}. Press Ctrl+C to stop.")
-                    write_clock_metadata(path)
-                    log_samples(samples, output, first_sample)
+                directories = [output_dir]
+                if args.baseline_output_dir is not None:
+                    directories.append(args.baseline_output_dir)
+                for index, directory in enumerate(directories):
+                    directory.mkdir(exist_ok=True)
+                    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+                    path = directory / f"gsr_{timestamp}.csv"
+                    tracker=None;callbacks={}
+                    if args.participant_id:
+                        from gsr_phase_metadata import PhaseMetadata
+                        phase=("stabilization" if index==0 else "baseline") if args.baseline_output_dir else args.phase
+                        tracker=PhaseMetadata(path,args.participant_id,args.experiment_session,phase,
+                                              session.decode("ascii"),args.baseline_dir)
+                        callbacks["on_sample"]=tracker.observe
+                    try:
+                        with path.open("x", newline="", encoding="utf-8") as output:
+                            print(f"Logging GSR to {path}. Press Ctrl+C to stop.")
+                            write_clock_metadata(path)
+                            write_acquisition(path, acquisition, session, args.port, args.baud)
+                            if acquisition["status"] == "unverified":
+                                print("Warning: ADC acquisition settings are unverified. Upload the updated GSR sketch.", file=sys.stderr)
+                            if index == 0 and args.baseline_output_dir is not None:
+                                first_sample = log_samples(samples, output, first_sample, rotate_requested=begin_baseline, **callbacks)
+                            else:
+                                log_samples(samples, output, first_sample, **callbacks)
+                    finally:
+                        if tracker is not None:
+                            error=sys.exc_info()[0]
+                            outcome="stopped" if error is KeyboardInterrupt else "error" if error else "rollover"
+                            # Keep rollover reads responsive: defer auxiliary disk I/O
+                            # until STOP; capture the real file-finalization time now.
+                            pending_phase_metadata.append((tracker,time.perf_counter(),outcome))
             finally:
                 try:
                     connection.write(b"STOP," + session + b"\n")
                 except OSError as error:
                     print(f"Warning: could not send STOP on {args.port}: {error}", file=sys.stderr)
+                for tracker,closed_pc,outcome in pending_phase_metadata:
+                    try:
+                        metadata=tracker.save(closed_pc,outcome)
+                        print(f"Phase metadata saved for {tracker.path}")
+                        for warning in metadata.get("baseline_to_task_gap",{}).get("warnings",[]):
+                            print(f"Phase-gap notice: {warning}",file=sys.stderr)
+                    except (OSError,ValueError,TypeError,csv.Error) as metadata_error:
+                        print(f"Warning: could not save phase metadata: {metadata_error}",file=sys.stderr)
     except KeyboardInterrupt:
         print("\nGSR logging stopped.")
         return 0

@@ -2,6 +2,7 @@
 
 import csv
 import json
+import math
 from bisect import bisect_left, bisect_right
 from datetime import datetime
 from pathlib import Path
@@ -16,6 +17,7 @@ from joystick_interpretation import Rules as JoystickRules
 from joystick_interpretation import load_configuration
 from live_features import RollingStream, format_comparison
 from recording_clock import verify_shared_clock
+from interpretation_outputs import InterpretationOutputs
 
 
 class ReplayStream:
@@ -58,7 +60,7 @@ class ReplayStream:
         return status, values
 
 
-class ReplaySession:
+class ReplaySession(InterpretationOutputs):
     def __init__(
         self, xbox, gsr, baseline, interpreter=None, audit_path=None, *,
         joystick_interpreter=None, joystick_audit_path=None, task_context=None,
@@ -76,87 +78,10 @@ class ReplaySession:
         self.duration = self.last_pc - self.first_pc
         self.position = 0.0
         self.started_at = None
-        self.interpreter = interpreter
-        self.audit_path = audit_path
-        self.interpretation = None
-        self.interpretation_error = None
-        self.gsr_status = ""
-        self.joystick_interpreter = joystick_interpreter
-        self.joystick_audit_path = joystick_audit_path
-        self.task_context = task_context or {}
-        self.joystick_interpretation = None
-        self.joystick_error = None
-        self.xbox_status = ""
-
-    def record_joystick(self, result):
-        start, end, samples = self.xbox.rolling.last_window
-        status, values = result
-        record = self.joystick_interpreter.evaluate(start, end, values, samples, status, self.task_context)
-        if self.joystick_audit_path is not None:
-            try:
-                with self.joystick_audit_path.open("a", encoding="utf-8") as stream:
-                    stream.write(json.dumps(record, allow_nan=False) + "\n")
-            except OSError as error:
-                self.joystick_error = f"Could not write joystick audit: {error}"
-        self.joystick_interpretation = record
-
-    def joystick_interpretation_text(self):
-        if self.xbox.error or self.joystick_error:
-            return f"uncertain · {self.xbox.error or self.joystick_error}"
-        if self.xbox_status.startswith("Samples are stale"):
-            return f"uncertain · {self.xbox_status}"
-        record = self.joystick_interpretation
-        if record is None:
-            return self.xbox_status or "Waiting for the first joystick window."
-        context = ", ".join(f"{key}={value}" for key, value in record["task_context"].items())
-        coverage = record["coverage_percent"]
-        lines = [
-            f"Experimental interpretation · {record['state']}", record["timing_status"],
-            f"Coverage {coverage:.2f}%" if coverage is not None else "Coverage unavailable",
-            f"Task context · {context or 'unavailable'}",
-        ]
-        for metric, item in record["features"].items():
-            observed = item["observed_change"]
-            detail = f" (observed {observed})" if observed != item["change_state"] else ""
-            lines.append(f"{metric}: {item['change_state']}{detail}")
-        feature_reasons = dict.fromkeys(
-            reason for item in record["features"].values() for reason in item["reasons"]
+        self.setup_interpretations(
+            baseline, self.gsr, self.xbox, interpreter, audit_path,
+            joystick_interpreter, joystick_audit_path, task_context,
         )
-        return "\n".join(lines + list(dict.fromkeys([*record["reasons"], *feature_reasons])))
-
-    def record_interpretation(self, result):
-        self.write_interpretation(*self.gsr.rolling.last_window, result)
-
-    def write_interpretation(self, start, end, samples, result):
-        status, values = result
-        current = values["mean_gsr_raw"] if values is not None else None
-        record = self.interpreter.evaluate(start, end, current, samples, status)
-        if self.audit_path is not None:
-            try:
-                with self.audit_path.open("a", encoding="utf-8") as stream:
-                    stream.write(json.dumps(record, allow_nan=False) + "\n")
-            except OSError as error:
-                self.interpretation_error = f"Could not write interpretation log: {error}"
-        self.interpretation = record
-
-    def interpretation_text(self):
-        if self.gsr.error or self.interpretation_error:
-            return f"uncertain · {self.gsr.error or self.interpretation_error}"
-        record = self.interpretation
-        if self.gsr_status.startswith("Samples are stale"):
-            return f"uncertain · {self.gsr_status}"
-        if record is None:
-            return "Waiting for the first GSR window."
-        def number(value):
-            return "unavailable" if value is None else f"{value:.4g}"
-        return "\n".join([
-            f"Experimental interpretation · {record['state']}",
-            record["timing_status"],
-            f"Mean {number(record['raw_mean_adc'])} ADC · baseline {number(record['baseline_mean_adc'])} ADC · "
-            f"change {number(record['difference_adc'])} ADC · z {number(record['z_score'])}",
-            f"Coverage {number(record['coverage_percent'])}%",
-            *record["reasons"],
-        ])
 
     @property
     def finished(self):
@@ -186,7 +111,7 @@ class ReplaySession:
                 rolling.next_end += gsr_features.DEFAULT_STEP_SECONDS
         xbox = self.xbox.advance(pc_time, self.record_joystick if self.joystick_interpreter else None)
         self.xbox_status = xbox[0]
-        return format_comparison(*gsr, self.baseline), format_comparison(*xbox, self.baseline)
+        return format_comparison(*gsr, self.baseline, gsr_reference=self.interpreter.baseline if self.interpreter else None), format_comparison(*xbox, self.baseline)
 
 
 def load_replay(
@@ -198,8 +123,41 @@ def load_replay(
     xbox_samples = features.read_recording(xbox)
     gsr_samples = gsr_features.read_recording(gsr)
     profile = load_baseline(baseline)
+    from session_validation import validate_association
+    association_warnings=validate_association(profile.participant_id,[gsr,xbox],baseline=profile)
     rules = load_rules(rules_path) if rules_path is not None else Rules()
     joystick_rules, context = load_configuration(joystick_rules_path) if joystick_rules_path else (JoystickRules(), {})
+    quality, recordings = baseline_gsr_quality(baseline, profile)
+    session = ReplaySession(
+        xbox_samples, gsr_samples, profile, Interpreter(gsr_reference(baseline, profile, rules), quality, rules,
+                    baseline_shape=baseline_gsr_shape(baseline, profile) if rules.mode == "baseline_comparison" else None),
+        joystick_interpreter=JoystickInterpreter(profile.metrics, joystick_rules), task_context=context,
+    )
+    session.association_warnings=association_warnings
+    if audit:
+        folder = gsr_features.ANALYSIS_DIR
+        folder.mkdir(exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        session.audit_path = folder / f"{gsr.stem}_{stamp}_interpretation.jsonl"
+        with session.audit_path.open("x", encoding="utf-8") as stream:
+            stream.write(json.dumps({
+                "type": "replay_metadata", "participant": profile.participant_id,
+                "association_warnings": association_warnings,
+                "baseline_profile": str(baseline), "baseline_gsr": [str(path) for path in recordings],
+                "gsr": str(gsr), "rules_file": str(rules_path) if rules_path else None,
+            }) + "\n")
+        session.joystick_audit_path = folder / f"{xbox.stem}_{stamp}_joystick_interpretation.jsonl"
+        with session.joystick_audit_path.open("x", encoding="utf-8") as stream:
+            stream.write(json.dumps({
+                "type": "replay_metadata", "participant": profile.participant_id,
+                "association_warnings": association_warnings,
+                "baseline_profile": str(baseline), "xbox": str(xbox),
+                "rules_file": str(joystick_rules_path) if joystick_rules_path else None,
+            }) + "\n")
+    return session
+
+
+def baseline_gsr_quality(baseline, profile):
     baseline_folder = baseline.parent.parent / profile.session
     if baseline.parent.name == profile.session:
         baseline_folder = baseline.parent
@@ -213,26 +171,43 @@ def load_replay(
             quality, _ = inspect_signal(read_diagnostic_recording(recordings[0]))
         except (OSError, ValueError, csv.Error):
             pass
-    session = ReplaySession(
-        xbox_samples, gsr_samples, profile, Interpreter(profile.metrics["mean_gsr_raw"], quality, rules),
-        joystick_interpreter=JoystickInterpreter(profile.metrics, joystick_rules), task_context=context,
-    )
-    if audit:
-        folder = gsr_features.ANALYSIS_DIR
-        folder.mkdir(exist_ok=True)
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        session.audit_path = folder / f"{gsr.stem}_{stamp}_interpretation.jsonl"
-        with session.audit_path.open("x", encoding="utf-8") as stream:
-            stream.write(json.dumps({
-                "type": "replay_metadata", "participant": profile.participant_id,
-                "baseline_profile": str(baseline), "baseline_gsr": [str(path) for path in recordings],
-                "gsr": str(gsr), "rules_file": str(rules_path) if rules_path else None,
-            }) + "\n")
-        session.joystick_audit_path = folder / f"{xbox.stem}_{stamp}_joystick_interpretation.jsonl"
-        with session.joystick_audit_path.open("x", encoding="utf-8") as stream:
-            stream.write(json.dumps({
-                "type": "replay_metadata", "participant": profile.participant_id,
-                "baseline_profile": str(baseline), "xbox": str(xbox),
-                "rules_file": str(joystick_rules_path) if joystick_rules_path else None,
-            }) + "\n")
-    return session
+    return quality, recordings
+
+
+def gsr_reference(path, profile, rules):
+    """New rules use raw samples; legacy rules retain window-summary references."""
+    from experiment_session import Summary, summarize
+    if rules.mode != "baseline_comparison":
+        return profile.metrics["mean_gsr_raw"]
+    if profile.gsr_raw_summary is not None:
+        from experiment_session import gsr_comparison_summary
+        return gsr_comparison_summary(profile)
+    _, recordings = baseline_gsr_quality(path, profile)
+    if len(recordings) == 1:
+        recording = read_diagnostic_recording(recordings[0])
+        return summarize([sample.raw for sample in recording.samples])
+    return Summary(0, None, None, None, None, None)
+
+
+def baseline_gsr_shape(baseline, profile, settings_path=None):
+    """Reassess original raw baseline with current settings for live and replay.
+
+    Missing/invalid diagnostics cannot silently count as a stable baseline. Old
+    saved profiles (including P004) are evaluated without changing their files.
+    """
+    from dataclasses import asdict
+    from gsr_baseline_quality import load_diagnostic_settings, interpretation_quality
+    settings = None
+    try:
+        settings = load_diagnostic_settings(settings_path)
+        _, recordings = baseline_gsr_quality(baseline, profile)
+        if len(recordings) != 1:
+            raise ValueError("Expected one original raw GSR baseline CSV to verify local drift and shape.")
+        result = interpretation_quality(read_diagnostic_recording(recordings[0]), settings)
+        result["source_csv"] = str(recordings[0])
+        return result
+    except (OSError, ValueError, TypeError, KeyError, csv.Error) as error:
+        return {"available": False, "passed": False,
+                "warnings": [f"Baseline shape quality unavailable: {error}"],
+                "settings": asdict(settings) if settings is not None else None,
+                "notice": "Experimental quality thresholds; not physiologically validated."}
