@@ -511,6 +511,21 @@ baseline-like. This is temporal consistency only, not physiological confirmation
 Stale/invalid data reset the sequence. Candidate labels, quality, evidence status,
 and adaptation eligibility must not be conflated. Each pathway has its own audit.
 
+Configuration scope: `baseline_comparison` and `experimental_heuristic` accept
+only the default `family_metrics` and `conflict_policy="majority_direction"`.
+Alternative family metrics or conflict policies are rejected, not silently ignored.
+An omitted/null conflict policy resolves to majority voting in those modes and to
+`require_full_pattern` in `conservative`. Conservative mode supports custom families
+and all three documented policies with its own z-score rule configuration; it is
+not a drop-in replacement for baseline-comparison feature tolerances.
+
+GSR display/evaluation direction follows the backend configuration: `lower_counts`
+maps ADC decreases to HIGH candidates; `higher_counts` reverses that mapping.
+Unknown direction cannot produce HIGH/LOW labels. Missing/blank direction evidence
+marks comparison interpretations Unreliable/Provisional without hiding ADC changes.
+Provided text records an assumption or evidence reference, not verified calibration;
+physiological confirmation and adaptation eligibility remain false.
+
 Earlier `experimental_heuristic` z-score modes and conservative custom rules remain
 available for historical compatibility. The z fields retained in preset schemas
 apply to those older modes; they do not replace Method A's ±5 ADC tolerance or the

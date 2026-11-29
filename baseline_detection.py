@@ -19,7 +19,7 @@ def transition(engine, record, proposed, end, valid):
 
 def gsr_window(engine, start, end, current, samples, status):
     # Reuse the existing quality diagnostics and normalization, without invoking its z-rule.
-    from gsr_interpretation import Interpreter, quality_flags
+    from gsr_interpretation import Interpreter, quality_flags, candidate_from_adc_change, MISSING_DIRECTION_EVIDENCE
     rules = engine.rules
     record = Interpreter(engine.baseline, engine.baseline_quality,
                          replace(rules, mode='conservative', baseline_band_abs_z=None, candidate_abs_z=None)).evaluate(start, end, current, samples, status)
@@ -53,24 +53,27 @@ def gsr_window(engine, start, end, current, samples, status):
         reasons.append('Window coverage insufficient or unconfigured.')
     if delta is None or not math.isfinite(delta):
         reasons.append('Current value or baseline mean unavailable.')
-    proposed = 'uncertain'
-    if observed == 'baseline_like':
-        proposed = 'baseline_like'
-    elif rules.direction == 'unknown':
+    observed_candidate = candidate_from_adc_change(observed, rules.direction)
+    proposed = observed_candidate
+    if observed != 'baseline_like' and rules.direction == 'unknown':
         reasons.append('Sensor-response direction unknown.')
-    else:
-        higher = (observed == 'adc_increased') == (rules.direction == 'higher_counts')
-        proposed = 'higher_arousal_candidate' if higher else 'lower_arousal_candidate'
+    evidence_warnings = []
+    evidence_present = bool(rules.direction_evidence.strip())
+    if not evidence_present:
+        evidence_warnings.append(MISSING_DIRECTION_EVIDENCE)
     valid = not reasons
     record.update(observed_adc_change=observed, tolerance_adc=rules.adc_tolerance,
-                  reliability='unreliable_provisional' if baseline_reasons or reasons else 'provisional_unverified_mapping',
+                  reliability='unreliable_provisional' if baseline_reasons or reasons or evidence_warnings else 'provisional_unverified_mapping',
+                  observed_candidate_state=observed_candidate,
+                  direction_evidence_present=evidence_present, direction_evidence_verified=False,
+                  interpretation_warnings=evidence_warnings,
                   baseline_shape_quality=shape,
-                  quality_warnings=list(dict.fromkeys([*baseline_reasons, *reasons])),
+                  quality_warnings=list(dict.fromkeys([*baseline_reasons, *reasons, *evidence_warnings])),
                   confirmed_evidence=False, adaptation_eligible=False,
                   temporal_confirmation_only=True,
                   baseline_quality_passed=not baseline_reasons,
                   baseline_quality_warnings=baseline_reasons,
-                  reasons=reasons + ['Unverified hardware-direction hypothesis; not a validated arousal classification.'] + baseline_reasons)
+                  reasons=reasons + ['Unverified hardware-direction hypothesis; not a validated arousal classification.'] + baseline_reasons + evidence_warnings)
     return transition(engine, record, proposed if valid else 'uncertain', end, valid)
 
 

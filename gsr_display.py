@@ -1,6 +1,7 @@
 """Presentation-only GSR category, separated from quality and persistence."""
 import math
 from gsr_baseline_quality import adc_change
+from gsr_interpretation import candidate_from_adc_change, MISSING_DIRECTION_EVIDENCE
 
 
 NO_PREDICTION = "No valid prediction"
@@ -21,9 +22,15 @@ def format_detection(record, audit_error=None):
     if not finite(tolerance) or tolerance<0:
         valid=False
     observed=adc_change(delta,tolerance) if valid else 'uncertain'
-    heading={'adc_decreased':'HIGH AROUSAL candidate', 'adc_increased':'LOW AROUSAL candidate',
-             'baseline_like':'BASELINE-LIKE'}.get(observed,NO_PREDICTION)
+    candidate=candidate_from_adc_change(observed,record.get('rules',{}).get('direction','unknown'))
+    heading={'higher_arousal_candidate':'HIGH AROUSAL candidate', 'lower_arousal_candidate':'LOW AROUSAL candidate',
+             'baseline_like':'BASELINE-LIKE'}.get(candidate,NO_PREDICTION)
     warnings=list(dict.fromkeys([*record.get('quality_warnings',[]),*record.get('baseline_quality_warnings',[]),*flags]))
+    if valid and candidate=='uncertain':
+        warnings.append('Configured sensor-response direction is unknown; no directional arousal prediction is available.')
+    evidence=record.get('rules',{}).get('direction_evidence','')
+    if (not isinstance(evidence,str) or not evidence.strip()) and MISSING_DIRECTION_EVIDENCE not in warnings:
+        warnings.append(MISSING_DIRECTION_EVIDENCE)
     if audit_error:
         warnings.append(audit_error)
     if not valid:

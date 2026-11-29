@@ -30,7 +30,7 @@ class Rules:
     higher_pattern: dict = field(default_factory=dict)
     mapping_evidence: str = ""
     mapping_context: dict = field(default_factory=dict)
-    conflict_policy: str = "require_full_pattern"
+    conflict_policy: str | None = None
     mode: str = "conservative"
     heuristic_min_votes: int = 2
     tolerance_sd_multiplier: float = 2.0
@@ -65,8 +65,17 @@ class Rules:
             for family, direction in self.higher_pattern.items()
         ):
             raise ValueError("higher_pattern must specify increased or decreased by behavioural family.")
+        if self.conflict_policy is None:
+            # Preserve each mode's historical behavior when the field is omitted.
+            object.__setattr__(self, "conflict_policy", "require_full_pattern" if self.mode == "conservative" else "majority_direction")
         if self.conflict_policy not in ("require_full_pattern", "allow_baseline_like", "majority_direction"):
             raise ValueError("Unknown conflict_policy.")
+        if self.mode in ("baseline_comparison", "experimental_heuristic"):
+            fixed = {family: metrics[0] for family, metrics in FAMILIES.items()}
+            if self.family_metrics != fixed:
+                raise ValueError(f"{self.mode} supports only the default family_metrics (fixed three-feature voting); use conservative mode for alternative family metrics.")
+            if self.conflict_policy != "majority_direction":
+                raise ValueError(f"{self.mode} supports only conflict_policy='majority_direction'; use conservative mode for other conflict policies.")
         if not isinstance(self.mapping_evidence, str):
             raise ValueError("mapping_evidence must be text.")
         if not math.isfinite(self.tolerance_sd_multiplier) or self.tolerance_sd_multiplier < 0:

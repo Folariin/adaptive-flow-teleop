@@ -24,7 +24,7 @@ from rule_presets import EXPERIMENTAL, preset_path
 
 CONFIGURATIONS={'A':('mean',5.0),'B':('median',5.0),'C':('mean',2.0),'D':('median',2.0)}
 CATEGORIES=('HIGH candidate','LOW candidate','BASELINE-LIKE','No valid prediction')
-CATEGORY_MAP={'adc_decreased':CATEGORIES[0],'adc_increased':CATEGORIES[1],'baseline_like':CATEGORIES[2]}
+CANDIDATE_LABELS={'higher_arousal_candidate':CATEGORIES[0],'lower_arousal_candidate':CATEGORIES[1],'baseline_like':CATEGORIES[2]}
 
 
 def references(samples):
@@ -74,7 +74,7 @@ def evaluate(reference_recording, target, bounds, settings, rules, *, participan
             current=window_median if statistic=='median' else window_mean
             record=engines[key].evaluate(start,end,current,selected,'Coverage OK' if covered else 'Missing or invalid coverage')
             warnings=list(dict.fromkeys([*record['quality_warnings'],*external_warnings]))
-            category=CATEGORY_MAP.get(record['observed_adc_change'],'No valid prediction')
+            category=CANDIDATE_LABELS.get(record['observed_candidate_state'],'No valid prediction')
             eligible=bool(category!='No valid prediction' and record['baseline_quality_passed'] and not warnings)
             rows.append(dict(participant=participant,session=session,phase=phase,configuration=key,
                 reference_kind=kind,tolerance_adc=tolerance,start_pc_s=start,end_pc_s=end,
@@ -83,6 +83,7 @@ def evaluate(reference_recording, target, bounds, settings, rules, *, participan
                 baseline_mean_adc=refs['mean'],baseline_median_adc=refs['median'],
                 selected_reference_adc=refs[kind],difference_adc=record['difference_adc'],
                 predicted_category=category,observed_adc_change=record['observed_adc_change'],
+                observed_candidate_state=record['observed_candidate_state'],configured_direction=rules.direction,
                 reliability='quality_eligible_experimental' if eligible else 'unreliable_provisional',
                 reliability_eligible=eligible,quality_warnings=' | '.join(warnings),
                 temporal_classifier_state=record['state'],confirmed_evidence=False,adaptation_eligible=False))

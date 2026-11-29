@@ -20,6 +20,23 @@ class State(str, Enum):
     UNCERTAIN = "uncertain"
 
 
+MISSING_DIRECTION_EVIDENCE = "Sensor-response direction evidence is missing; configured direction is an unverified hypothesis."
+
+
+def candidate_from_adc_change(observed, direction):
+    """Immediate experimental candidate, independent of quality and persistence.
+
+    A raw neutral change is direction-independent. Unknown sensor direction never
+    supplies a HIGH/LOW label. This function does not establish calibration.
+    """
+    if observed == "baseline_like":
+        return State.BASELINE.value
+    if observed not in ("adc_increased", "adc_decreased") or direction not in ("higher_counts", "lower_counts"):
+        return State.UNCERTAIN.value
+    higher = (observed == "adc_increased") == (direction == "higher_counts")
+    return State.HIGHER.value if higher else State.LOWER.value
+
+
 @dataclass(frozen=True)
 class Rules:
     direction: str = "unknown"
